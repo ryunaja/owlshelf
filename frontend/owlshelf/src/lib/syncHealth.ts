@@ -25,6 +25,8 @@ export interface HealthSnapshot extends SyncHealth {
   status: SyncStatus;
   peers: readonly string[];
   running: boolean;
+  /** Whether anyone else is in the room at all (§6.7 roster). */
+  shared: boolean;
   lastClose: { code: number; reason: string } | null;
 }
 
@@ -32,6 +34,7 @@ const UNKNOWN: Omit<HealthSnapshot, "roomId"> = {
   status: "offline",
   peers: [],
   running: false,
+  shared: true,
   lastClose: null,
   tone: "busy",
   label: "Not connected yet",
@@ -62,6 +65,7 @@ function snapshotOf(
   status: SyncStatus,
   peers: readonly string[],
   running: boolean,
+  shared: boolean,
   lastClose: { code: number; reason: string } | null,
 ): HealthSnapshot {
   return {
@@ -69,8 +73,9 @@ function snapshotOf(
     status,
     peers,
     running,
+    shared,
     lastClose,
-    ...healthOf(status, lastClose, peers, running),
+    ...healthOf(status, lastClose, peers, running, shared),
   };
 }
 
@@ -104,6 +109,7 @@ export function createSyncHealthStore(deps: SyncHealthDeps = {}): SyncHealthStor
       previous !== undefined &&
       previous.status === next.status &&
       previous.running === next.running &&
+      previous.shared === next.shared &&
       previous.label === next.label &&
       previous.detail === next.detail &&
       previous.tone === next.tone &&
@@ -135,6 +141,7 @@ export function createSyncHealthStore(deps: SyncHealthDeps = {}): SyncHealthStor
               event.status,
               current?.peers ?? [],
               true,
+              current?.shared ?? true,
               event.lastClose ?? current?.lastClose ?? null,
             ),
           );
@@ -175,7 +182,7 @@ export function createSyncHealthStore(deps: SyncHealthDeps = {}): SyncHealthStor
         asked.add(roomId);
         set(
           roomId,
-          snapshotOf(roomId, info.status, info.peers, info.running, info.lastClose),
+          snapshotOf(roomId, info.status, info.peers, info.running, info.shared, info.lastClose),
         );
       } catch {
         // A closed worker or a purged room: leave the last known state alone.

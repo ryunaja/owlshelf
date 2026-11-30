@@ -148,7 +148,6 @@ export async function importRoom(
     // A fresh authorSeq space — this device's own, never the exporter's.
     nextAuthorSeq: 1,
     clock: { ts: 0, counter: 0 },
-    migration: "promoted",
     createdAt: now,
   };
 

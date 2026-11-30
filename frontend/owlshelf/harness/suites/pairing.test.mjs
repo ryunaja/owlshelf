@@ -600,6 +600,29 @@ export default {
             const statement = await joinerDb.meta.get(`leave:${roomId}`);
             assert(statement !== undefined, "the signed leave statement survives the purge");
             assertEqual(statement.deviceId, DEVICE_B, "and names the leaver");
+
+            // A shelf this device left cannot be edited. The tab that kept the
+            // screen open used to reach the command path and get a raw "unknown
+            // room"; a leave that still accepted writes would mint ops for a
+            // room with no record, no key and no peers, which nothing can ever
+            // read or garbage-collect.
+            const edit = await joiner.handle({
+              id: 5,
+              kind: "cmd",
+              cmd: {
+                cmdId: "cmd-after-leave",
+                kind: "putLocation",
+                roomId,
+                location: { name: "Desk", icon: "🗄️", description: "" },
+              },
+            });
+            assertEqual(edit.ok, false, "editing a shelf this device left is refused");
+            assertEqual(edit.error.code, "validation", "as a command refusal");
+            assertEqual(
+              await joinerDb.locations.where("profileId").equals(roomId).count(),
+              0,
+              "and nothing is written",
+            );
           });
         });
       },

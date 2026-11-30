@@ -109,8 +109,8 @@ function isQuotaError(error: unknown): boolean {
   return candidate?.name === "QuotaExceededError" || candidate?.inner?.name === "QuotaExceededError";
 }
 
-/** `${deviceId8}-${nanoid}` — collision-safe across installs, unlike the
- *  deterministic seeds (`p1`, `loc-home-shelf`) the migration remaps. */
+/** `${deviceId8}-${nanoid}` — collision-safe across installs and across the
+ *  rows an imported backup keeps. */
 function mintRowId(deviceId: string, uuid: string): string {
   const prefix = deviceId.replace(/-/g, "").slice(0, 8);
   const suffix = uuid.replace(/-/g, "").slice(0, 10);

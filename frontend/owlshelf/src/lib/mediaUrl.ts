@@ -7,7 +7,7 @@
  * `[roomId+hash]`, so the resolver takes the ROOM as well as the hash
  * (review-2 P1-3): a bare hash cannot find the blob. The roomId is the
  * owning row's `profileId` — encoding it into the URL was rejected because
- * it would rewrite every stored `imageUrl` at migration for no gain.
+ * it would rewrite every stored `imageUrl` for no gain.
  *
  * Object URLs are cached with reference counting and revoked at zero, so a
  * list of 200 cards does not leak 200 blobs. The cache is keyed by

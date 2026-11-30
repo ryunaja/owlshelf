@@ -34,7 +34,6 @@ export function makeRoom(overrides = {}) {
     cursorIn: {},
     nextAuthorSeq: 1,
     clock: { ts: 0, counter: 0 },
-    migration: "promoted",
     createdAt: 0,
     ...overrides,
   };

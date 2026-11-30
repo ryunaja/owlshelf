@@ -2,8 +2,8 @@
  * liveQuery.test.mjs — the invariant that broke the profile page.
  *
  * `useLive` used to call `ensureOpen()` INSIDE the liveQuery querier.
- * `ensureOpen` runs the migration, which opens read-write transactions, and
- * Dexie rejects those inside a liveQuery context:
+ * `ensureOpen` can open the database, which runs a read-write upgrade
+ * transaction, and Dexie rejects those inside a liveQuery context:
  *
  *   "Readwrite transaction in liveQuery context."
  *

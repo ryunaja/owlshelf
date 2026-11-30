@@ -18,7 +18,7 @@
  * the reducer, and a tab that renders a badge must not drag those in.
  */
 
-import { CLOSE } from "./sync";
+import { CLOSE, type SyncStatus } from "./sync";
 
 /** The frames the relay uses to say WHY it closed (its `reason` field). */
 export const CLOSE_REASON = {
@@ -211,27 +211,93 @@ export interface SyncHealth {
   detail: string;
   /** Present only when something is wrong. */
   trouble: SyncTrouble | null;
+  /** True when a manual retry can help even though no close code explains why
+   *  (the ladder gave up: there is nothing to quote, but "Try again" is the
+   *  only useful action). Absent means "ask `trouble.retryable`". */
+  canRetry?: boolean;
 }
+
+/**
+ * The calm state for a shelf nobody else has joined (§6.7 roster of one).
+ *
+ * Green rather than a spinner on purpose: nothing is pending and nothing is
+ * wrong. The words carry the meaning, so the colour is never the only signal —
+ * the same rule the pill keeps everywhere else.
+ */
+const LOCAL_ONLY: SyncHealth = {
+  tone: "ok",
+  label: "Local only",
+  detail: "This shelf is only on this device. Share it to sync with another device.",
+  trouble: null,
+};
 
 /** §6.6's badge state, derived. Pure, so it is testable without a worker. */
 export function healthOf(
-  status: "offline" | "connecting" | "syncing" | "synced" | "attention",
+  status: SyncStatus,
   lastClose: { code: number; reason: string } | null,
   peers: readonly string[],
   running: boolean,
+  /**
+   * Whether anyone else is in this room at all (§6.7 roster).
+   *
+   * A shelf nobody has joined is not "syncing" and not "offline" — there is no
+   * other end yet. Both labels were wrong on a profile that had never been
+   * shared: "Syncing…" could never finish (`sync.ts` `peers`), and red
+   * "Offline" implied a failure where the truthful state is "only on this
+   * device". `true` is the safe default for a caller that does not know: an
+   * unshared shelf shows the wrong word for a moment, a shared one never shows
+   * "Local only" when it is in fact shared.
+   */
+  shared = true,
 ): SyncHealth {
   const trouble = lastClose ? describeClose(lastClose.code, lastClose.reason) : null;
   const code = trouble ? ` (${trouble.code})` : "";
+  // A live connection is PROOF of sharing, whatever the roster says: the roster
+  // is owner-signed, so a room paired through the dev hand-off can still list
+  // only the owner while a member is connected and converging — and calling that
+  // shelf "Local only" is the same class of lie in the other direction.
+  //
+  // Deliberately NOT used by `waiting-peer` below: there, a connection is only a
+  // hash that has not answered, and a leftover socket from THIS device would
+  // make a one-device shelf claim that a peer can be waited for.
+  const widelyShared = shared || peers.length > 0;
 
   if (!running) {
-    return trouble
-      ? { tone: "error", label: trouble.title, detail: trouble.detail + code, trouble }
-      : {
-          tone: "busy",
-          label: "Not connected yet",
-          detail: "This device has not opened a connection for this shelf.",
-          trouble: null,
-        };
+    if (trouble) {
+      return { tone: "error", label: trouble.title, detail: trouble.detail + code, trouble };
+    }
+    // No engine, and nobody to sync with: the calm state, not a spinner that
+    // will never stop.
+    if (!widelyShared) return LOCAL_ONLY;
+    return {
+      tone: "busy",
+      label: "Not connected yet",
+      detail: "This device has not opened a connection for this shelf.",
+      trouble: null,
+    };
+  }
+
+  if (status === "exhausted") {
+    // The ladder is spent. Not a network state any more: the next move is the
+    // user's, and the retry button is the only thing that should look like a
+    // way forward.
+    const detail = trouble
+      ? trouble.detail + code + " This device stopped retrying — press Try again to start now."
+      : "This device stopped retrying. Press Try again to start now.";
+    return { tone: "error", label: "Couldn't reconnect", detail, trouble, canRetry: true };
+  }
+
+  if (status === "device-offline") {
+    // The BROWSER has no network. Blaming the relay with a 1006 was wrong: the
+    // relay was never reached, and nothing on this device can reach it until
+    // the phone, the Wi-Fi or the tunnel comes back.
+    if (!widelyShared) return LOCAL_ONLY;
+    return {
+      tone: "warn",
+      label: "No network",
+      detail: "This device is offline. Changes stay on it and sync when it reconnects.",
+      trouble: null,
+    };
   }
 
   if (status === "attention") {
@@ -246,11 +312,60 @@ export function healthOf(
   }
 
   if (status === "synced") {
+    if (!widelyShared) return LOCAL_ONLY;
     return {
       tone: "ok",
       label: peers.length > 0 ? `Up to date · ${peers.length} online` : "Up to date",
-      detail: peers.length > 0 ? "Every change on this device has reached its peers." : "Connected.",
+      detail:
+        peers.length > 0
+          ? "Every change on this device has reached its peers."
+          : "This shelf is shared, but no other device is online right now.",
       trouble: null,
+    };
+  }
+
+  if (status === "reconnecting") {
+    // The ladder is alive: not an error the user must act on, and not
+    // "offline" either (which is terminal). The code stays in the detail so a
+    // support thread can still quote it.
+    return {
+      tone: "busy",
+      label: "Reconnecting…",
+      detail: trouble
+        ? trouble.detail + code + " This device keeps trying."
+        : "Dialling the relay again.",
+      trouble,
+    };
+  }
+
+  if (status === "waiting-peer") {
+    // §6.7's own wording: "waiting for a peer — open your other device".
+    //
+    // This branch asks the ROSTER, not the presence list. A connection hash is
+    // not a device: a leftover socket from this same device (a worker that did
+    // not close, a reload) sits in the relay's presence list and appears as a
+    // "peer" that will never answer, so `shared || peers.length > 0` reported
+    // "Waiting for a peer" on a shelf whose roster names exactly one device.
+    // `shared` is owner-signed membership (§6.7) and is the only claim strong
+    // enough to say "somebody else is in this room".
+    if (!shared) return LOCAL_ONLY;
+    if (peers.length === 0) {
+      return {
+        tone: "ok",
+        label: "No peer to sync",
+        detail:
+          "Nothing is connected to this shelf right now. Changes stay on this device until another one opens it.",
+        trouble: null,
+      };
+    }
+    return {
+      tone: "warn",
+      label: "Waiting for a peer",
+      // Connections, not devices: presence names connection ids and a device is
+      // only identifiable once it has sent a sealed body.
+      detail: `${peers.length} connection(s) are open but none answered. Open the other device, or try again.`,
+      trouble: null,
+      canRetry: true,
     };
   }
 
@@ -273,12 +388,15 @@ export function healthOf(
   }
 
   // `offline`, with or without a remembered close.
-  return trouble
-    ? { tone: "error", label: `Offline · ${trouble.title}`, detail: trouble.detail + code, trouble }
-    : {
-        tone: "error",
-        label: "Offline",
-        detail: "Sync is not running for this shelf right now.",
-        trouble: null,
-      };
+  if (trouble) {
+    return { tone: "error", label: `Offline · ${trouble.title}`, detail: trouble.detail + code, trouble };
+  }
+  // A shelf with nobody else in it is not failing when it is not connected.
+  if (!widelyShared) return LOCAL_ONLY;
+  return {
+    tone: "error",
+    label: "Offline",
+    detail: "Sync is not running for this shelf right now.",
+    trouble: null,
+  };
 }

@@ -74,6 +74,76 @@ export default {
   name: "socketHub — one socket per device, not one per room (§9)",
   tests: [
     {
+      name: "an 'already-joined' refusal is success, not a fatal close",
+      async run() {
+        // Relay-log evidence: the same connId refused "already-joined" for two
+        // rooms every ~300 ms. The room WAS joined; the old code closed it
+        // anyway, the engine redialled, the fresh adapter joined again, and
+        // every new adapter fires `onopen` (which resets the retry counter), so
+        // the cap could never break the cycle.
+        const { hub, wires } = makeHub();
+        const a = hub.socketFactory(RELAY);
+        const b = hub.socketFactory(RELAY);
+        a.send(hello("room-a", HASH_A));
+        b.send(hello("room-b", HASH_B));
+        wires[0].open();
+        await tick();
+
+        let closed = null;
+        b.onclose = (event) => {
+          closed = event;
+        };
+
+        const before = wires[0].sent.length;
+        b.send(JSON.stringify({ v: 1, type: "op", roomId: "room-b" }));
+        assertEqual(wires[0].sent.length, before, "held until the room is in");
+
+        wires[0].deliver({
+          type: "join-refused",
+          hash: HASH_B,
+          code: 1013,
+          reason: "already-joined",
+        });
+        await tick();
+
+        assertEqual(closed, null, "the room is NOT closed");
+        assertEqual(wires[0].sent.length, before + 1, "its queue flushes");
+        assertEqual(sentOf(wires[0], "leave").length, 0, "no leave: we ARE in the room");
+        hub.stop();
+      },
+    },
+    {
+      name: "a second adapter for one room supersedes the stale one",
+      async run() {
+        // Two adapters for one hash meant `dispatch`'s `find` handed every frame
+        // to the FIRST one — the abandoned listener — while the live engine saw
+        // nothing. "Connected but never syncing" is that shape.
+        const { hub, wires } = makeHub();
+        const first = hub.socketFactory(RELAY);
+        first.send(hello("room-a", HASH_A));
+        wires[0].open();
+        await tick();
+
+        const firstClosed = [];
+        first.onclose = (event) => firstClosed.push(event);
+
+        const second = hub.socketFactory(RELAY);
+        second.send(hello("room-a", HASH_A));
+        await tick();
+
+        assertEqual(firstClosed.length, 1, "the stale adapter is closed");
+        assertEqual(firstClosed[0].code, 1000, "with NORMAL, so nothing retries it");
+
+        let arrived = 0;
+        second.onmessage = () => {
+          arrived += 1;
+        };
+        wires[0].deliver({ type: "presence", hash: HASH_A, members: ["c1"] });
+        assertEqual(arrived, 1, "the newest adapter gets the room's frames");
+        hub.stop();
+      },
+    },
+    {
       name: "two rooms on one relay share ONE wire, and the second joins it",
       async run() {
         const { hub, wires } = makeHub();

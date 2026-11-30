@@ -1,10 +1,9 @@
 /**
  * hash.ts — content addressing for media (plan §8.1).
  *
- * One implementation, because the migration and the capture path must agree:
- * a blob staged from a legacy `data:` URL and the same image captured again
- * have to land on the same `files` row, or the store grows a duplicate per
- * re-upload.
+ * One implementation, because a blob imported from a backup and the same
+ * image captured again have to land on the same `files` row, or the store
+ * grows a duplicate per re-upload.
  */
 
 /** Lowercase hex SHA-256 of the bytes. */

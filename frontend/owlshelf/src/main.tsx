@@ -6,7 +6,7 @@ import { requestPersistentStorage } from '@/lib/db'
 import { registerServiceWorker } from '@/lib/pwa'
 
 // Dev-only service-worker hygiene (plan §12.14): dev SWs serve stale cached
-// bundles and break migration debugging. ?clear-sw unregisters every SW and
+// bundles and make debugging stale-code bugs impossible. ?clear-sw unregisters every SW and
 // clears every cache, then reloads clean. Never registered in prod builds.
 if (import.meta.env.DEV && typeof location !== "undefined" && location.search.includes("clear-sw")) {
   (async () => {

@@ -122,6 +122,8 @@ export async function verify(
  * exactly one identity. A module-level singleton would hand the harness's
  * isolated databases the same key, which would make "two devices" a lie.
  */
+/** IN-FLIGHT only: dropped when the read settles. See `getDeviceKeys` — the
+ *  answer is re-read because the store can be emptied under an open page. */
 const keyPromises = new WeakMap<OwlshelfDB, Promise<DeviceKeys>>();
 
 async function mintKeys(): Promise<DeviceKeys> {
@@ -144,6 +146,13 @@ async function mintKeys(): Promise<DeviceKeys> {
  *
  * Returns the STORED record, not the minted one, so a loser of the race signs
  * with the key the room actually knows.
+ *
+ * The record is re-read on every call; only the in-flight read is cached.
+ * Clearing site data with the page open empties the store underneath it, and a
+ * cached keypair then signs the epoch-1 anchor of a room whose `ownerPub` is a
+ * key that was never written down — an anchor that can never be verified again
+ * and control ops that are all refused. Re-reading one meta row costs nothing
+ * next to a shelf that cannot prove it is its own.
  */
 export function getDeviceKeys(db: OwlshelfDB): Promise<DeviceKeys> {
   const existing = keyPromises.get(db);
@@ -160,10 +169,10 @@ export function getDeviceKeys(db: OwlshelfDB): Promise<DeviceKeys> {
       await db.meta.put({ key: META_KEYS.deviceKeys, ...minted });
       return minted;
     });
-  })().catch((error: unknown) => {
-    // A failed mint must not be cached, or the device is stuck keyless.
+  })().finally(() => {
+    // Dropped on SUCCESS too, not just on failure: a resolved keypair is a
+    // memory of a store that may no longer contain it.
     keyPromises.delete(db);
-    throw error;
   });
 
   keyPromises.set(db, promise);

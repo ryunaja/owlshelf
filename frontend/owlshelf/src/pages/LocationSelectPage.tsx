@@ -11,6 +11,8 @@ interface LocationSelectPageProps {
   onSelectLocation: (location: Location) => void;
   onBack: () => void;
   onOpenSearch: () => void;
+  /** A member's leave committed: this shelf is no longer on the device. */
+  onLeftShelf: () => void;
 }
 
 export function LocationSelectPage({
@@ -18,6 +20,7 @@ export function LocationSelectPage({
   onSelectLocation,
   onBack,
   onOpenSearch,
+  onLeftShelf,
 }: LocationSelectPageProps) {
   const { locations, loading, addLocation, updateLocation, deleteLocation } = useLocations(profile.id);
   const [addDialogOpen, setAddDialogOpen] = useState(false);
@@ -151,6 +154,7 @@ export function LocationSelectPage({
         roomId={profile.id}
         roomName={profile.name}
         onClose={() => setShareOpen(false)}
+        onLeft={onLeftShelf}
       />
     </div>
   );

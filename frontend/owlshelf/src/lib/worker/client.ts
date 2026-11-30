@@ -29,6 +29,8 @@ import type { Profile } from "../../types/item";
 import { createWorkerHost, type PortLike, type WorkerHost } from "./host";
 import {
   isReply,
+  type BackupExportReply,
+  type BackupImportReply,
   type DevOp,
   type DevState,
   type MintReply,
@@ -243,6 +245,11 @@ export interface WorkerClient {
   roomInfo(roomId: string): Promise<RoomInfo>;
   /** "Try again" on a failed shelf: dial now instead of waiting out the backoff. */
   syncRetry(roomId: string): Promise<void>;
+  // ── Backup (§8.3, step 7a) ───────────────────────────────────────────────
+  /** Seal one shelf. Runs in the worker: KDF plus encryption is not tab work. */
+  exportBackup(roomId: string, password: string): Promise<BackupExportReply>;
+  /** Load an archive as a NEW shelf. Refusals reject with the reason. */
+  importBackup(bytes: Uint8Array, password: string, name?: string): Promise<BackupImportReply>;
   /** Unsolicited worker → tab messages (`blob-arrived`, `sync-status`). */
   onEvent(handler: (event: WorkerEvent) => void): () => void;
   /**
@@ -335,6 +342,16 @@ export function createWorkerClient(
       requestVoid((id) => ({ id, kind: "pairing-rehome", roomId, accept })),
     roomInfo: (roomId) => request<RoomInfo>((id) => ({ id, kind: "room-info", roomId })),
     syncRetry: (roomId) => requestVoid((id) => ({ id, kind: "sync-retry", roomId })),
+    exportBackup: (roomId, password) =>
+      request<BackupExportReply>((id) => ({ id, kind: "backup-export", roomId, password })),
+    importBackup: (bytes, password, name) =>
+      request<BackupImportReply>((id) => ({
+        id,
+        kind: "backup-import",
+        bytes,
+        password,
+        ...(name === undefined ? {} : { name }),
+      })),
     onEvent: (handler) => transport.onEvent(handler),
     onPromote: (handler) => promotions?.(handler) ?? (() => {}),
     devOp: (roomId, op, hash) =>

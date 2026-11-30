@@ -49,6 +49,8 @@
 import type { Command, CommandAck, MoveResult } from "../cmd";
 import type { SyncStatus } from "../sync";
 import type { Profile } from "../../types/item";
+import type { RoomBackup } from "../backupExport";
+import type { ImportBackupResult } from "../backupImport";
 
 /** A selection move: one command per item, reported per item (Gate E). */
 export interface MoveManyRequest {
@@ -79,6 +81,10 @@ export interface DevState {
   /** `getDeviceId` persists on first call, so it is a WRITE and cannot be
    *  read from a tab (§5). The panel displays it, so it travels here. */
   deviceId: string | null;
+  /** How that id was resolved, newest first. Empty when the host was built
+   *  with an injected `getDeviceId` (tests), because the trace lives in the
+   *  real resolver. See `DeviceIdStep` in db.ts for why it is recorded. */
+  identityTrace: readonly { at: number; outcome: string; detail: string }[];
 }
 
 /** Gate G's engine operations. Not part of the app's protocol. */
@@ -116,8 +122,40 @@ export type MintReply = { ok: true; fragment: string } | { ok: false; reason: st
 /** Everything the share screen and the rotation gate need, in one read. */
 export interface RoomInfo {
   roomId: string;
-  /** `getDeviceId` persists on first call, so only the worker can answer this. */
+  /** `getDeviceId` persists on first call, so only the worker can answer this.
+   *  `null` means UNKNOWN, not "no device": see `identityUnknown`. */
   deviceId: string | null;
+  /**
+   * True when this device's identity could not be read (storage blocked, the
+   * database closing, a failed transaction).
+   *
+   * `deviceId: null` used to be indistinguishable from "not the owner", and the
+   * share dialog treated it as such: a freshly created shelf announced "This
+   * shelf was shared with you by its owner" and offered **Leave this shelf…**,
+   * which deletes the local copy. A failure to READ an identity is not evidence
+   * about who owns anything, so it gets its own flag and its own copy.
+   */
+  identityUnknown: boolean;
+  /**
+   * True when this store created the shelf, has since LOST the identity that
+   * created it, and therefore cannot ever manage it.
+   *
+   * The reported sequence: site data cleared while the page kept running, a
+   * profile created without a reload (so the room and its epoch-1 anchor were
+   * stamped with the pre-wipe id), then a reload that mints a new id. The room
+   * is owned by an id nobody holds, this device is not on the roster, and the
+   * owner private key is gone — so no admit, no revoke, no rotation, no rehome,
+   * and the ghost owner can never be removed, because only that missing key
+   * could sign the epoch that removes it
+   * (`owlshelf-ownership-succession.md` §4.7).
+   *
+   * Computed from three LOCAL facts, no protocol: `room.createdBy` is set and is
+   * not this device (a joined room never sets it), this device is not on the
+   * roster, and no keypair here matches `ownerPub`. The middle fact alone is
+   * also true of a device waiting to be admitted after a join, which is exactly
+   * why the first fact is recorded rather than inferred.
+   */
+  orphaned: boolean;
   isOwner: boolean;
   keyGen: number;
   /** Set by a signed `rotate-key` notice: the room moved on without us. */
@@ -125,8 +163,21 @@ export interface RoomInfo {
   /** A verified `rehome` op waiting for the user's consent (§6.7). */
   pendingRelayUrl: string | null;
   status: SyncStatus;
-  /** Devices the live engine has seen. Empty when no engine is running. */
+  /** CONNECTION ids the live engine has seen, excluding our own (`peers`). Empty
+   *  when no engine is running. A connection is not a device: presence names
+   *  hashes, and a device becomes identifiable only once it has sent a sealed
+   *  body — so nothing may present this list as "devices". */
   peers: readonly string[];
+  /**
+   * Whether anyone else is in this room at all (§6.7 roster).
+   *
+   * Not derivable from `peers`: a shared shelf whose other devices are offline
+   * has no peers either, and the two states need different words — "no other
+   * device online right now" versus "this shelf is only on this device". It is
+   * `false` for a room whose roster names nobody but us, which is the state the
+   * badge used to render as a permanent "Syncing…".
+   */
+  shared: boolean;
   /**
    * Why the last connection ended, if it ended badly.
    *
@@ -185,6 +236,16 @@ export type WorkerRequest =
   // ── The documented plan gap (code-vs-plan §4) ────────────────────────────
   /** §6.6's pull side: a tab saw a missing blob and wants the worker to ask. */
   | { id: number; kind: "blob-demand"; roomId: string; hash: string }
+  // ── Backup (§8.3, step 7a) ───────────────────────────────────────────────
+  /**
+   * Seal one shelf into an archive. A READ of the database, but it runs in the
+   * worker for two reasons: PBKDF2 at 600 000 iterations plus deflate/encrypt
+   * over every blob would freeze the tab it ran in, and the writer thread is
+   * the one already holding the store open.
+   */
+  | { id: number; kind: "backup-export"; roomId: string; password: string }
+  /** Load an archive as a NEW shelf (the re-root path). WRITES, always. */
+  | { id: number; kind: "backup-import"; bytes: Uint8Array; password: string; name?: string }
   // ── Dev-only (Gate G instrumentation) ────────────────────────────────────
   | { id: number; kind: "dev-op"; roomId: string; op: DevOp; hash?: string }
   | { id: number; kind: "dev-state"; roomId: string }
@@ -232,6 +293,13 @@ export function isEvent(message: WorkerMessage): message is WorkerEvent {
   return typeof (message as WorkerReply).id !== "number";
 }
 
+/** An archive in flight: the manifest stays in the worker, where it was built.
+ *  A tab needs the bytes, the file name and the warnings — nothing else. */
+export type BackupExportReply = Omit<RoomBackup, "manifest">;
+
+/** What a load tells the caller. `roomId` is the NEW room, never the archive's. */
+export type BackupImportReply = ImportBackupResult;
+
 /** The reply value types, so callers do not cast. */
 export interface ReplyValues {
   cmd: CommandAck;
@@ -249,6 +317,8 @@ export interface ReplyValues {
   "room-info": RoomInfo;
   "sync-retry": null;
   "blob-demand": boolean;
+  "backup-export": BackupExportReply;
+  "backup-import": BackupImportReply;
   "dev-op": unknown;
   "dev-state": DevState;
   "dev-export-room": string | null;

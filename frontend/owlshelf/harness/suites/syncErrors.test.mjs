@@ -117,6 +117,125 @@ export default {
       },
     },
     {
+      name: "health: a shelf nobody else has joined is 'Local only', never a spinner",
+      async run() {
+        // The reported defect: a profile that was never shared showed "Syncing…"
+        // forever (the engine asked ITSELF for catch-up and nobody answered).
+        // The words have to say why there is nothing to wait for.
+        const health = healthOf("synced", null, [], true, false);
+        assertEqual(health.tone, "ok", "calm, not busy");
+        assertEqual(health.label, "Local only", "label");
+        assert(health.detail.includes("only on this device"), "the detail says why");
+        assertEqual(health.trouble, null, "no code to show");
+      },
+    },
+    {
+      name: "health: an unshared shelf that is not connected is not an outage",
+      async run() {
+        // Red "Offline" on a shelf with no other end implies a failure the user
+        // should act on. There is nothing to act on.
+        const stopped = healthOf("offline", null, [], true, false);
+        assertEqual(stopped.tone, "ok", "not an error");
+        assertEqual(stopped.label, "Local only", "label");
+        const never = healthOf("offline", null, [], false, false);
+        assertEqual(never.tone, "ok", "and not a spinner either");
+        assertEqual(never.label, "Local only", "label without an engine");
+      },
+    },
+    {
+      name: "health: a real failure still outranks 'Local only'",
+      async run() {
+        const health = healthOf("offline", { code: 1006, reason: "" }, [], true, false);
+        assertEqual(health.tone, "error", "a failure is a failure");
+        assert(health.detail.includes("1006"), "the code survives");
+      },
+    },
+    {
+      name: "health: a shared shelf with nobody online is not 'Local only'",
+      async run() {
+        const health = healthOf("synced", null, [], true, true);
+        assertEqual(health.label, "Up to date", "still shared");
+        assert(health.detail.includes("no other device"), "the detail names the state");
+      },
+    },
+    {
+      name: "health: a live peer proves the shelf is shared, even with a stale roster",
+      async run() {
+        // The roster is owner-signed, so a room paired through the dev hand-off
+        // can list only the owner while a member is connected. "Local only"
+        // there would be the same lie in the other direction.
+        const health = healthOf("synced", null, ["c1"], true, false);
+        assertEqual(health.label, "Up to date · 1 online", "the peer wins");
+      },
+    },
+    {
+      name: "health: an unanswered catch-up says 'No peer to sync' or 'Waiting for a peer'",
+      async run() {
+        // The two cases need different sentences: nobody is there at all, or
+        // somebody is there and silent. Both were "Syncing…" forever.
+        const alone = healthOf("waiting-peer", null, [], true, true);
+        assertEqual(alone.label, "No peer to sync", "nobody connected");
+        assertEqual(alone.tone, "ok", "nothing is broken");
+        assert(alone.detail.includes("stay on this device"), "says where the data is");
+
+        const silent = healthOf("waiting-peer", null, ["c1"], true, true);
+        assertEqual(silent.label, "Waiting for a peer", "a peer is there");
+        assertEqual(silent.tone, "warn", "and that is worth a warning");
+        assertEqual(silent.canRetry, true, "Try again re-asks");
+
+        // An unshared shelf is simply local, whatever the transport is doing.
+        assertEqual(healthOf("waiting-peer", null, [], true, false).label, "Local only", "local");
+
+        // A leftover socket from THIS device is a connection hash, not a
+        // device: the roster (owner-signed) is the only claim strong enough to
+        // say somebody else is in the room. One device listed, one phantom
+        // connection, and the old code said "Waiting for a peer".
+        assertEqual(
+          healthOf("waiting-peer", null, ["phantom"], true, false).label,
+          "Local only",
+          "the roster wins over a phantom connection",
+        );
+      },
+    },
+    {
+      name: "health: a scheduled retry is 'Reconnecting…', not a red flash",
+      async run() {
+        const health = healthOf("reconnecting", { code: 1006, reason: "" }, [], true, true);
+        assertEqual(health.tone, "busy", "not an error while the ladder lives");
+        assertEqual(health.label, "Reconnecting…", "label");
+        assertEqual(health.trouble?.code, 1006, "the code is still carried");
+        assert(health.detail.includes("1006"), "and readable in the tooltip");
+        assert(health.detail.includes("keeps trying"), "says what happens next");
+      },
+    },
+    {
+      name: "health: a browser with no network is 'No network', not a relay failure",
+      async run() {
+        // A phone in a lift never reached the relay, so a 1006 there blamed the
+        // wrong party. The device state has its own word and its own advice.
+        const health = healthOf("device-offline", null, [], true, true);
+        assertEqual(health.tone, "warn", "a warning, not an outage");
+        assertEqual(health.label, "No network", "label");
+        assert(health.detail.includes("Changes stay on it"), "says the data is safe");
+        assertEqual(health.trouble, null, "nothing to quote");
+        // And an unshared shelf in the same state is simply local.
+        assertEqual(healthOf("device-offline", null, [], true, false).label, "Local only", "local");
+      },
+    },
+    {
+      name: "health: a spent retry ladder offers Try again and keeps the last code",
+      async run() {
+        const health = healthOf("exhausted", { code: 1006, reason: "" }, [], true, true);
+        assertEqual(health.tone, "error", "tone");
+        assertEqual(health.label, "Couldn't reconnect", "label");
+        assertEqual(health.canRetry, true, "the retry lever is offered");
+        assert(health.detail.includes("1006"), "the last code survives");
+        assert(health.detail.includes("Try again"), "and the sentence names the lever");
+        // No code at all still offers the lever.
+        assertEqual(healthOf("exhausted", null, [], true, true).canRetry, true, "no code needed");
+      },
+    },
+    {
       name: "health: attention is a warning, not a failure",
       async run() {
         const health = healthOf("attention", null, [], true);

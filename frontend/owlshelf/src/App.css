@@ -2120,15 +2120,47 @@
   flex: none;
 }
 
+/* A danger button reads as a button at rest — border and red label — and only
+   deepens on hover. `--danger` used to be undefined, which made the declaration
+   invalid at computed-value time: the fill fell back to `transparent`, so the
+   white label vanished and the button "appeared" only when `:hover` repainted
+   it. */
 .share-danger {
   color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 45%, transparent);
+}
+
+/* The leave trigger sits alone at the foot of the dialog, so it carries its own
+   resting surface: visible without hovering, brighter only on hover. Declared
+   before `:hover` so the equal-specificity hover rule still wins. */
+.share-leave > .share-danger {
+  background: var(--danger-light);
+}
+
+/* After `.btn-ghost:hover`, which would otherwise strip the red back to grey. */
+.share-danger:hover {
+  color: var(--danger-hover);
   border-color: var(--danger);
+  background: color-mix(in srgb, var(--danger) 14%, transparent);
 }
 
 .share-danger-solid {
   background: var(--danger);
   color: #fff;
-  box-shadow: none;
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--danger) 28%, transparent);
+}
+
+/* Same lift as `.btn-primary:hover`, but it stays red: the green accent would
+   read as "the safe one", which leaving the shelf is not. */
+.share-danger-solid:hover {
+  background: var(--danger-hover);
+  color: #fff;
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--danger) 36%, transparent);
+  transform: translateY(-1px);
+}
+
+.share-danger-solid:active {
+  transform: translateY(0);
 }
 
 .share-warning {

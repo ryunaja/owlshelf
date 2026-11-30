@@ -34,7 +34,13 @@ import { syncHealth, type HealthSnapshot } from "./syncHealth";
 import { isVisible } from "./visible";
 import { readRoom } from "./roomMeta";
 import { META_KEYS, type Room } from "./stores";
-import type { MintReply, PairingReply, RoomInfo } from "./worker/protocol";
+import type {
+  BackupExportReply,
+  BackupImportReply,
+  MintReply,
+  PairingReply,
+  RoomInfo,
+} from "./worker/protocol";
 import type { Condition, Item, ItemType, Location, LocationWithCount, Profile } from "../types/item";
 
 // ─── Row shapes (a stored row carries the reducer-owned columns) ───────────
@@ -71,12 +77,12 @@ interface LiveResult<T> {
 /**
  * Subscribe to a Dexie live query, AFTER the database is open.
  *
- * `ensureOpen()` must NOT run inside the querier. It opens read-write
- * transactions (the migration), and Dexie rejects those inside a liveQuery
- * context with "Readwrite transaction in liveQuery context" — the query then
- * fails permanently, `value` stays null, and the page renders its loading
- * skeleton forever with no way to create anything. So the open happens here,
- * once, and every querier stays a pure read.
+ * `ensureOpen()` must NOT run inside the querier. Opening the database can
+ * run a version upgrade, and Dexie rejects a read-write transaction inside a
+ * liveQuery context with "Readwrite transaction in liveQuery context" — the
+ * query then fails permanently, `value` stays null, and the page renders its
+ * loading skeleton forever with no way to create anything. So the open happens
+ * here, once, and every querier stays a pure read.
  *
  * The setState calls land in promise and subscription callbacks, which is the
  * "subscribe to an external system" shape react-hooks/set-state-in-effect
@@ -176,8 +182,8 @@ export interface UseProfilesResult {
   error: Error | null;
   addProfile: (data: Omit<Profile, "id">) => Promise<void>;
   /** Re-subscribes the live query, and therefore re-runs `ensureOpen`: the
-   *  migration promise resets on failure, so this is the retry path after a
-   *  failed open. */
+   *  open promise resets on failure, so this is the retry path after a failed
+   *  open. */
   reload: () => Promise<void>;
 }
 
@@ -214,6 +220,61 @@ export function useProfiles(): UseProfilesResult {
     addProfile,
     reload,
   };
+}
+
+// ─── Active-shelf presence (the leave guard, §15.17) ───────────────────────
+
+/**
+ * Run `onGone` the moment the shelf on screen stops existing on this device.
+ *
+ * A leave is a PURGE (§15.17): the profile row it deletes IS the room, so the
+ * screen that was showing it becomes a view of something nothing can be written
+ * to — `cmd.ts` refuses every command with "unknown room". Without this the tab
+ * simply stays there: the user "leaves", the purge commits, and they are still
+ * inside a shelf whose rows are gone, clicking buttons that all fail.
+ *
+ * Three deliberate choices:
+ *
+ *  1. **A single-row read, not the `useProfiles` list.** The list is filtered by
+ *     tombstones and answered a tick late, and a profile created and selected in
+ *     the same breath must never read as missing.
+ *  2. **The callback fires from the live-query emission**, like every other
+ *     external-system update in this file — never synchronously from the effect,
+ *     which would be a cascading render on every mount.
+ *  3. **A failed read is not a leave.** The `error` branch is silent: a database
+ *     error must not eject the user from a shelf that still exists.
+ *
+ * `onGone` must be stable (`useCallback`); it is a subscription dependency.
+ */
+export function useShelfGone(profileId: string | null, onGone: () => void): void {
+  useEffect(() => {
+    if (profileId === null) return;
+    let cancelled = false;
+    let subscription: { unsubscribe: () => void } | null = null;
+
+    ensureOpen()
+      .then(() => {
+        if (cancelled) return;
+        subscription = liveQuery(() => db.profiles.get(profileId)).subscribe({
+          next: (row) => {
+            if (cancelled) return;
+            if (row === undefined) onGone();
+          },
+          error: () => {
+            /* see (3) above — the row may still be there */
+          },
+        });
+      })
+      .catch(() => {
+        /* `ensureOpen` is retried by every other live query, and a shelf that
+           cannot be read cannot be proven gone. */
+      });
+
+    return () => {
+      cancelled = true;
+      subscription?.unsubscribe();
+    };
+  }, [profileId, onGone]);
 }
 
 // ─── useLocations ─────────────────────────────────────────────────────────
@@ -688,6 +749,21 @@ export const pairing = {
   /** Accept or ignore a staged relay move (§6.7's trust prompt). */
   rehome: (roomId: string, accept: boolean): Promise<void> =>
     getClient().then((client) => client.resolveRehome(roomId, accept)),
+};
+
+// ─── Backup (§8.3, step 7a) ───────────────────────────────────────────────
+//
+// Both halves run in the WORKER. Export only reads, but PBKDF2 at 600 000
+// iterations plus deflate/encrypt over every blob is seconds of CPU, and a tab
+// that froze for it would look like a hung dialog. Import writes, so §5 leaves
+// it no choice at all — and the archive bytes travel over the port rather than
+// being re-read here, so there is one implementation of the format.
+
+export const backup = {
+  export: (roomId: string, password: string): Promise<BackupExportReply> =>
+    getClient().then((client) => client.exportBackup(roomId, password)),
+  load: (bytes: Uint8Array, password: string, name?: string): Promise<BackupImportReply> =>
+    getClient().then((client) => client.importBackup(bytes, password, name)),
 };
 
 // ─── Sync health (the badge §6.6 asks for) ────────────────────────────────

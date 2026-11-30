@@ -41,15 +41,18 @@
  */
 
 import { CommandError, executeCommand, executeMoveMany } from "../cmd";
-import { ensureOpen as ensureOpenSingleton } from "../db";
+import { deviceIdDiagnostics, ensureOpen as ensureOpenSingleton } from "../db";
 import { DEFAULT_RELAY_URL, SyncEngine, type SocketFactory } from "../sync";
 import { createSocketHub } from "../socketHub";
 import { readRoom } from "../roomMeta";
 import { exportRoom, importRoom, setRoomRelayUrl } from "../roomShare";
+import { exportRoomBackup } from "../backupExport";
+import { importBackup } from "../backupImport";
 import { mintJoinFragment } from "../pairing";
 import { confirmRehome, dismissRehome } from "../control";
 import { createRoom, joinRoom, leaveRoom, rejoinRoom, repairRoom, repairRosters, revokeDevice } from "../rooms";
 import type { OwlshelfDB } from "../db";
+import { META_KEYS } from "../stores";
 import type { Room } from "../stores";
 import type {
   DevState,
@@ -71,8 +74,8 @@ export interface PortLike {
 export interface WorkerHostDeps {
   db: OwlshelfDB;
   getDeviceId: () => Promise<string>;
-  /** Opens the db and finishes the migration. Defaults to the app singleton;
-   *  the harness injects one bound to its isolated database. */
+  /** Opens the db. Defaults to the app singleton; the harness injects one
+   *  bound to its isolated database. */
   ensureOpen?: () => Promise<void>;
   /** Test seam: the engine's socket. Production omits it and gets a real one. */
   socketFactory?: SocketFactory;
@@ -84,6 +87,8 @@ export interface WorkerHostDeps {
   auditInterval?: number;
   drainInterval?: number;
   blobTimeout?: number;
+  /** Test seam: `MAX_ATTEMPTS`'s retry cap (§6.6). */
+  maxAttempts?: number;
 }
 
 export interface WorkerHost {
@@ -129,6 +134,17 @@ function summarize(body: unknown): string {
   return parts.length > 0 ? parts.join(" ") : "—";
 }
 
+/** `navigator.onLine` where it exists, and "online" where it does not.
+ *
+ *  A worker may not expose  at all (the Node harness does not), and
+ *  assuming OFFLINE there would stop the retry ladder for no reason — the
+ *  failure mode this whole mechanism exists to avoid, inverted.
+ */
+function deviceOnline(): boolean {
+  const nav = (globalThis as { navigator?: { onLine?: boolean } }).navigator;
+  return nav?.onLine !== false;
+}
+
 export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
   const { db, getDeviceId } = deps;
   const ensureOpen = deps.ensureOpen ?? ensureOpenSingleton;
@@ -153,8 +169,8 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
    * `ensureOpen` plus a ONE-TIME roster repair.
    *
    * Rooms written before `createRoom` minted anchors — every room the deleted
-   * `newRoom`/`createProfile` paths produced, and every room staged by the v1
-   * migration before it anchored — have a key and an id but no roster. The
+   * `newRoom`/`createProfile` paths produced — have a key and an id but no
+   * roster. The
    * minter refuses those (an invite with no pin lets any member claim
    * ownership), so the owner's share button used to fail with no way out.
    *
@@ -179,6 +195,23 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
     deps.defaultRelayUrl === undefined ? DEFAULT_RELAY_URL : deps.defaultRelayUrl;
 
   const engines = new Map<string, SyncEngine>();
+
+  /** Push the browser's link state into every live engine (§6.6). */
+  function pushOnline(online: boolean): void {
+    for (const engine of engines.values()) engine.setDeviceOnline(online);
+  }
+
+  // `online`/`offline` exist on WorkerGlobalScope as well as Window, and this
+  // code runs in both (a SharedWorker, or the single-tab fallback). Absent in
+  // the Node harness, where there is no network to lose.
+  const scope = globalThis as {
+    addEventListener?: (type: string, listener: () => void) => void;
+    removeEventListener?: (type: string, listener: () => void) => void;
+  };
+  const onOnline = () => pushOnline(true);
+  const onOffline = () => pushOnline(false);
+  scope.addEventListener?.("online", onOnline);
+  scope.addEventListener?.("offline", onOffline);
   /** roomId → the ports that asked for it. The engine lives while this is
    *  non-empty. */
   const wanters = new Map<string, Set<PortLike | undefined>>();
@@ -234,6 +267,7 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
       auditInterval: deps.auditInterval,
       drainInterval: deps.drainInterval,
       blobTimeout: deps.blobTimeout,
+      maxAttempts: deps.maxAttempts,
       onStatus: (status) => {
         log(roomId, "status", undefined, status);
         // A `synced` session is proof the last failure is history, so the code
@@ -260,6 +294,10 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
       },
       onRepairNeeded: () => log(roomId, "repair", undefined, "4404"),
     });
+    // The browser's link state, pushed into the engine (§6.6). Without it a
+    // phone in a lift shows "Can't reach the relay (1006)" — blaming a relay it
+    // never reached — and burns the retry ladder on dials that cannot work.
+    engine.setDeviceOnline(deviceOnline());
     engines.set(roomId, engine);
     // `start()` is not awaited: `room-add` must not block on a socket dial,
     // which can hang for the whole handshake deadline. It CAN reject — a
@@ -471,10 +509,41 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
       case "room-info": {
         const room = await readRoom(db, request.roomId);
         const engine = engines.get(request.roomId);
-        const deviceId = await getDeviceId().catch(() => null);
+        // A failed READ is not evidence about who owns anything: reported as
+        // its own flag so the UI cannot mistake "identity unknown" for "this
+        // shelf belongs to someone else" (which it did, next to a Leave button
+        // that deletes the local copy).
+        const deviceId = await getDeviceId().catch((cause: unknown) => {
+          log(
+            request.roomId,
+            "identity-failed",
+            undefined,
+            cause instanceof Error ? cause.message : String(cause),
+          );
+          return null;
+        });
+        // Three LOCAL facts, no protocol (§4.7 of the succession design): this
+        // store created the room, it is no longer the id that did, and neither
+        // the roster nor a keypair here can act for the owner. Read the key row
+        // directly instead of calling `getDeviceKeys`, which MINTS — a poll
+        // loop must never write.
+        const ownerKeyRow = await db.meta.get(META_KEYS.deviceKeys);
+        const holdsOwnerKey =
+          typeof room?.ownerPub === "string" &&
+          (ownerKeyRow as { pub?: string } | undefined)?.pub === room.ownerPub;
+        const onRoster =
+          deviceId !== null && (room?.roster.some((m) => m.deviceId === deviceId) ?? false);
         const info: RoomInfo = {
           roomId: request.roomId,
           deviceId,
+          identityUnknown: deviceId === null,
+          orphaned:
+            room !== undefined &&
+            room.createdBy !== undefined &&
+            deviceId !== null &&
+            room.createdBy !== deviceId &&
+            !onRoster &&
+            !holdsOwnerKey,
           // Role is DATA, not authorization (§6.7): it decides which buttons the
           // share screen offers, and the signature check happens in `rooms.ts`.
           isOwner:
@@ -486,6 +555,12 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
           pendingRelayUrl: room?.pendingRelayUrl ?? null,
           status: engine?.currentStatus ?? "offline",
           peers: engine ? [...engine.members] : [],
+          // The roster, not the live member list: a shelf shared with a device
+          // that is offline right now is still shared, and the badge says so.
+          shared:
+            room !== undefined &&
+            deviceId !== null &&
+            room.roster.some((m) => m.deviceId !== deviceId),
           ops: room ? await db.ops.where("roomId").equals(request.roomId).count() : 0,
           running: engine !== undefined,
           lastClose: closes.get(request.roomId) ?? null,
@@ -566,8 +641,49 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
           log: logs.get(request.roomId) ?? [],
           // `getDeviceId` persists on first call, so a tab cannot read it.
           deviceId: await getDeviceId().catch(() => null),
+          identityTrace: deviceIdDiagnostics(),
         };
         return state;
+      }
+
+      // ── Backup (§8.3, step 7a) ───────────────────────────────────────────
+      // The archive is sealed HERE, not in the tab: PBKDF2 and deflate over
+      // every blob are seconds of CPU, and the tab that owns the dialog must
+      // stay responsive. The reply carries the bytes and drops the manifest.
+      case "backup-export": {
+        await ready();
+        const backup = await exportRoomBackup(db, request.roomId, request.password);
+        // The manifest stays here: it is the writer's integrity claim over
+        // sections it just sealed, and a tab that re-read it could only
+        // disagree with bytes it already holds.
+        return {
+          bytes: backup.bytes,
+          filename: backup.filename,
+          warnings: backup.warnings,
+          missing: backup.missing,
+          orphanCount: backup.orphanCount,
+          rowCount: backup.rowCount,
+          fileCount: backup.fileCount,
+        };
+      }
+
+      case "backup-import": {
+        await ready();
+        // `defaultRelayUrl`, not the archive's: a backup carries no endpoint,
+        // so credentials never travel to a host the user did not choose.
+        const imported = await importBackup(
+          {
+            bytes: request.bytes,
+            password: request.password,
+            relayUrl: defaultRelayUrl,
+            ...(request.name === undefined ? {} : { name: request.name }),
+          },
+          { db, getDeviceId },
+        );
+        log(imported.roomId, "backup-imported", undefined, `${imported.rowCount} rows`);
+        // The room enters the engine set through `syncRuntime`'s liveQuery on
+        // `meta`, exactly like a created one — no special case here.
+        return imported;
       }
 
       case "dev-export-room":
@@ -621,6 +737,8 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
     },
 
     stop() {
+      scope.removeEventListener?.("online", onOnline);
+      scope.removeEventListener?.("offline", onOffline);
       for (const engine of engines.values()) engine.stop();
       hub.stop();
       engines.clear();

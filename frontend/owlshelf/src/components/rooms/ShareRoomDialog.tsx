@@ -24,8 +24,9 @@
  */
 
 import { useEffect, useState } from "react";
-import { Check, Copy, ShieldAlert, Users, X } from "lucide-react";
-import { pairing, useRoomInfo, useSyncHealth } from "@/lib/hooks";
+import { Check, Copy, HardDriveDownload, ShieldAlert, Users, X } from "lucide-react";
+import { backup, pairing, useRoomInfo, useSyncHealth } from "@/lib/hooks";
+import { downloadBytes } from "@/lib/download";
 import { describePairingFailure } from "@/lib/pairingErrors";
 import { copyText } from "@/lib/clipboard";
 import { ShareQr } from "./ShareQr";
@@ -36,11 +37,15 @@ export interface ShareRoomDialogProps {
   roomId: string;
   roomName: string;
   onClose: () => void;
+  /** The leave committed and this shelf's copy is gone. The caller leaves the
+   *  shelf screen here: staying would put the user in a shelf whose rows were
+   *  just purged, where every edit is refused. */
+  onLeft?: () => void;
 }
 
-export function ShareRoomDialog({ open, roomId, roomName, onClose }: ShareRoomDialogProps) {
+export function ShareRoomDialog({ open, roomId, roomName, onClose, onLeft }: ShareRoomDialogProps) {
   if (!open) return null;
-  return <ShareRoomBody roomId={roomId} roomName={roomName} onClose={onClose} />;
+  return <ShareRoomBody roomId={roomId} roomName={roomName} onClose={onClose} onLeft={onLeft} />;
 }
 
 interface MintState {
@@ -53,9 +58,10 @@ interface ShareRoomBodyProps {
   roomId: string;
   roomName: string;
   onClose: () => void;
+  onLeft?: () => void;
 }
 
-function ShareRoomBody({ roomId, roomName, onClose }: ShareRoomBodyProps) {
+function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps) {
   // The live half (roster, key generation, rotation flags) comes from IndexedDB;
   // the worker half (deviceId, ownership, engine status) is polled while the
   // dialog is open. 1.5 s is a presence indicator, not a progress bar.
@@ -72,10 +78,33 @@ function ShareRoomBody({ roomId, roomName, onClose }: ShareRoomBodyProps) {
   const [revoked, setRevoked] = useState<{ device: string; notified: boolean } | null>(null);
   const [confirmLeave, setConfirmLeave] = useState(false);
   const [leaving, setLeaving] = useState(false);
+  // Backup state is local to the form: the password must not survive the
+  // dialog, and a completed export is a one-shot fact, not a subscription.
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exportPassword, setExportPassword] = useState("");
+  const [exportConfirm, setExportConfirm] = useState("");
+  const [exporting, setExporting] = useState(false);
+  const [exportError, setExportError] = useState("");
+  const [exportWarnings, setExportWarnings] = useState<string[] | null>(null);
 
   const keyGen = room?.keyGen ?? 0;
   const me = info?.deviceId ?? null;
   const isOwner = info?.isOwner ?? false;
+  /**
+   * The worker could not read this device's id. That is UNKNOWN ownership, not
+   * "somebody else owns it": on a fresh profile whose id read failed, the old
+   * copy told the owner their own shelf "was shared with you by its owner" and
+   * offered a Leave button that deletes the local copy. Nothing on this screen
+   * may claim to know who owns the shelf until the id is readable.
+   */
+  const identityUnknown = info?.identityUnknown ?? false;
+  /**
+   * This store created the shelf and no longer holds the identity that did, so
+   * nothing here can manage it — and nothing can fix it from this device. The
+   * only honest action is to say so and offer to remove the unusable copy.
+   * `owlshelf-ownership-succession.md` §4.7.
+   */
+  const orphaned = info?.orphaned ?? false;
   const members = room?.roster ?? [];
   const online = new Set(info?.peers ?? []);
 
@@ -158,11 +187,40 @@ function ShareRoomBody({ roomId, roomName, onClose }: ShareRoomBodyProps) {
     setError("");
     try {
       await pairing.leave(roomId);
+      // The purge committed: `roomId` is no longer a room on this device. Close
+      // first so the dialog cannot outlive the screen it belongs to, then hand
+      // the caller the exit — a refresh would otherwise be the only way out of
+      // a shelf whose profile row (the room itself) has just been deleted.
       onClose();
+      onLeft?.();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not leave this shelf.");
     } finally {
       setLeaving(false);
+    }
+  };
+
+  const handleExport = async () => {
+    if (exportPassword.length < 8) {
+      setExportError("Use at least 8 characters. This password is the only way back into the file.");
+      return;
+    }
+    if (exportPassword !== exportConfirm) {
+      setExportError("The two passwords do not match.");
+      return;
+    }
+    setExporting(true);
+    setExportError("");
+    try {
+      const result = await backup.export(roomId, exportPassword);
+      downloadBytes(result.bytes, result.filename, "application/zip");
+      setExportWarnings(result.warnings);
+      setExportPassword("");
+      setExportConfirm("");
+    } catch (cause) {
+      setExportError(cause instanceof Error ? cause.message : "The backup could not be written.");
+    } finally {
+      setExporting(false);
     }
   };
 
@@ -185,9 +243,13 @@ function ShareRoomBody({ roomId, roomName, onClose }: ShareRoomBodyProps) {
               {isOwner ? `Share “${roomName}”` : `“${roomName}” devices`}
             </h2>
             <p className="dialog-subtitle">
-              {isOwner
-                ? "One code, one shelf. Share it in person or through a channel you trust."
-                : "This shelf was shared with you by its owner."}
+              {identityUnknown
+                ? "This device's identity could not be read, so the app cannot tell whether you own this shelf."
+                : orphaned
+                  ? "The device that created this shelf is no longer in this browser, so it cannot be managed from here."
+                  : isOwner
+                    ? "One code, one shelf. Share it in person or through a channel you trust."
+                    : "This shelf was shared with you by its owner."}
             </p>
           </div>
           <button className="dialog-close" onClick={onClose} aria-label="Close">
@@ -220,6 +282,21 @@ function ShareRoomBody({ roomId, roomName, onClose }: ShareRoomBodyProps) {
             // Rendering the member view while that is in flight would flash a
             // "Leave this shelf" button at the owner.
             <p className="field-hint">Checking this device…</p>
+          ) : orphaned ? (
+            /*
+              Not "shared with you by its owner" — that says somebody else owns
+              it, and the user's own data is sitting right there. Not an invite
+              either: re-pairing would admit a MEMBER to a room whose owner key
+              no longer exists, i.e. one more permanent ghost. State the loss,
+              name the only two things that are true, and offer nothing that
+              claims to repair it.
+            */
+            <p className="share-meta">
+              This shelf was created here before this browser's storage was cleared, so the
+              device that owns it is gone: this copy still syncs items with any device that
+              holds the key, but no device can be added, removed or re-keyed again. Relay:{" "}
+              {room?.relayUrl ?? "none set"} · key generation {keyGen}
+            </p>
           ) : isOwner ? (
             <>
               {fragment ? (
@@ -262,6 +339,16 @@ function ShareRoomBody({ roomId, roomName, onClose }: ShareRoomBodyProps) {
                 generation {keyGen}
               </p>
             </>
+          ) : identityUnknown ? (
+            // Not "the owner's device can show a code": this device may BE the
+            // owner's device and simply failed to read its id. Say what is
+            // wrong and what fixes it, and offer nothing destructive.
+            <p className="share-meta">
+              Could not read this device's id — the app cannot tell whether this device owns the
+              shelf, so it will not show an invite code or offer to leave. Reload the page; if it
+              keeps failing, check that this browser allows the app to store data. Relay:{" "}
+              {room?.relayUrl ?? "none set"} · key generation {keyGen}
+            </p>
           ) : (
             <p className="share-meta">
               Only the owner's device can show an invite code. Relay:{" "}
@@ -354,15 +441,137 @@ function ShareRoomBody({ roomId, roomName, onClose }: ShareRoomBodyProps) {
                 already has.
               </p>
             )}
+
+            {/*
+              A device that is not on the roster reads and writes its own copy but
+              is invisible to everyone else: "synced" and nothing shared. Saying so
+              here is the only place the user can learn it, because the failure is
+              an absence, not an error.
+            */}
+            {me !== null && !orphaned && !members.some((member) => member.deviceId === me) && (
+              <p className="field-hint" role="status">
+                This device is not on this shelf's roster yet, so changes it makes do not reach
+                the other devices. The owner's device has to accept it — or re-send the invite.
+              </p>
+            )}
           </div>
 
-          {info !== null && !isOwner && (
+          {/* §8.3's backup, from the shelf it belongs to. Any device may
+              export its own copy — the file re-roots on import, so it carries
+              no authority that could be abused, and for an ORPHANED shelf this
+              is the only way the data leaves this browser at all. */}
+          <div className="share-members">
+            <p className="share-members-title">
+              <HardDriveDownload size={13} strokeWidth={2} /> Backup
+            </p>
+            {!exportOpen ? (
+              <>
+                <p className="field-hint">
+                  Save an encrypted copy of this shelf — its rows and photos. It does not
+                  contain this device&apos;s identity or the room key: loading it elsewhere
+                  creates a NEW shelf, owned by that device, that the other devices here
+                  cannot see.
+                </p>
+                {orphaned && (
+                  <p className="field-hint">
+                    This shelf cannot be managed from this browser any more. A backup is the
+                    only way to carry its items and photos to a shelf you can manage.
+                  </p>
+                )}
+                <button
+                  className="btn-ghost"
+                  type="button"
+                  onClick={() => {
+                    setExportOpen(true);
+                    setExportWarnings(null);
+                    setExportError("");
+                  }}
+                >
+                  Export a backup…
+                </button>
+              </>
+            ) : (
+              <>
+                <label className="field-label" htmlFor="export-password">
+                  Password
+                </label>
+                <input
+                  id="export-password"
+                  className="field-input"
+                  type="password"
+                  autoComplete="new-password"
+                  value={exportPassword}
+                  onChange={(event) => setExportPassword(event.currentTarget.value)}
+                />
+                <label className="field-label" htmlFor="export-confirm">
+                  Repeat it
+                </label>
+                <input
+                  id="export-confirm"
+                  className="field-input"
+                  type="password"
+                  autoComplete="new-password"
+                  value={exportConfirm}
+                  onChange={(event) => setExportConfirm(event.currentTarget.value)}
+                />
+                <p className="field-hint">
+                  There is no password reset. Without this password the file cannot be opened,
+                  by anyone — so keep it somewhere you trust, separately from the file.
+                </p>
+                {exportWarnings !== null && (
+                  <div className="share-callout" role="status">
+                    <HardDriveDownload size={16} strokeWidth={2} />
+                    <div>
+                      <p className="share-callout-title">Saved.</p>
+                      <p className="share-callout-detail">
+                        {exportWarnings.length === 0
+                          ? "Every item and photo in this shelf is in the file."
+                          : exportWarnings.join(" ")}
+                      </p>
+                    </div>
+                  </div>
+                )}
+                {exportError && (
+                  <p className="field-error" role="alert">
+                    {exportError}
+                  </p>
+                )}
+                <div className="share-leave-actions">
+                  <button
+                    className="btn-ghost"
+                    type="button"
+                    disabled={exporting}
+                    onClick={() => {
+                      setExportOpen(false);
+                      setExportPassword("");
+                      setExportConfirm("");
+                      setExportError("");
+                    }}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    className="btn-primary"
+                    type="button"
+                    disabled={exporting}
+                    onClick={() => void handleExport()}
+                  >
+                    {exporting ? "Sealing…" : "Export"}
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+
+          {info !== null && me !== null && !isOwner && (
             <div className="share-leave">
               {confirmLeave ? (
                 <>
                   <p className="share-warning" role="alert">
                     Leaving deletes this shelf's copy from this device, including items and
                     media. Other devices keep their copies.
+                    {orphaned &&
+                      " Nothing on this device can manage this shelf again, so this is the only way to remove it."}
                   </p>
                   <div className="share-leave-actions">
                     <button

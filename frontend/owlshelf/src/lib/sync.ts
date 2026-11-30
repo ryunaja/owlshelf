@@ -47,7 +47,7 @@ import { getDeviceKeys } from "./keys";
 import { drainPlan, noteAttempt, recordPeerCursors, touchPeer } from "./outbox";
 import { admitDevice } from "./rooms";
 import { readRoom } from "./roomMeta";
-import type { Room, RowOp } from "./stores";
+import type { Room, RosterMember, RowOp } from "./stores";
 
 // ─── Status (§15.14) ───────────────────────────────────────────────────────
 
@@ -56,8 +56,22 @@ import type { Room, RowOp } from "./stores";
  * from prose. `attention` is composed by the caller from the room's flags
  * (forked, quarantine, conflicts, sole-copy, waiting-for-peer); the engine
  * only reports the transport states.
+ *
+ * `device-offline` and `exhausted` are the two states that used to be
+ * indistinguishable from "the relay is down": the first is the BROWSER losing
+ * the network (nothing to retry, nothing to charge to the relay), the second is
+ * the retry ladder giving up after `MAX_ATTEMPTS` and waiting for a human.
  */
-export type SyncStatus = "offline" | "connecting" | "syncing" | "synced" | "attention";
+export type SyncStatus =
+  | "offline"
+  | "device-offline"
+  | "connecting"
+  | "reconnecting"
+  | "syncing"
+  | "synced"
+  | "waiting-peer"
+  | "exhausted"
+  | "attention";
 
 // ─── Close codes (§15.4) ───────────────────────────────────────────────────
 
@@ -103,6 +117,63 @@ export function closeAction(code: number): CloseAction {
 
 export const BACKOFF_BASE = 1000;
 export const BACKOFF_MAX = 30_000;
+
+/**
+ * How many consecutive failed dials before the engine STOPS and waits.
+ *
+ * The ladder used to be unbounded, which is wrong in both directions: an
+ * unreachable relay left a phone dialling every 30 seconds forever (battery,
+ * and a badge that claimed "reconnecting" with no end), while a user who fixed
+ * the relay had no way to tell the app to try NOW. Six attempts covers the real
+ * cases — a relay restart, a laptop waking up, a Wi-Fi handover — and the last
+ * gap is ~32 s, so the total is under a minute and a half of patience.
+ *
+ * Exhaustion is not a dead end: `resume()` (a tab coming back, the badge's
+ * "Try again"), a new `online` event, and a manual `sync-retry` all reset the
+ * counter to zero.
+ */
+export const MAX_ATTEMPTS = 6;
+
+/**
+ * How long a dial may hang before it counts as a failure.
+ *
+ * A WebSocket that never opens and never closes is not hypothetical: a
+ * black-holed route, a proxy that accepts the TCP connection and never
+ * completes the upgrade, a captive portal. Without this timer the engine sat in
+ *  forever — no close, so no retry, so  never moved and
+ * the retry cap could never be reached.  was an unbounded state,
+ * which is the same defect as the old unbounded ladder wearing a different hat.
+ *
+ * 10s is longer than any healthy handshake (the relay's own deadline is 8s) and
+ * short enough that a dead dial is visible within one attempt.
+ */
+export const CONNECT_TIMEOUT = 10_000;
+
+/**
+ * How long a catch-up request may go unanswered before the room stops claiming
+ * to be syncing (§6.7 "mid-catch-up gating": `CATCHUP_FIRST_REPLY_TIMEOUT`,
+ * default 20s).
+ *
+ * The plan mandates this and the code did not have it: a request with no
+ * responder left the badge at `syncing` forever — the same defect as an
+ * unbounded retry ladder, a state that can never end. The deadline is re-armed
+ * on every accepted chunk, so a peer that answers once and then stalls is
+ * bounded too, and it is cleared when the end marker verifies.
+ */
+export const CATCHUP_TIMEOUT = 20_000;
+
+/**
+ * Is this relay address reachable with NO network at all?
+ *
+ * `navigator.onLine` is a link-layer guess: a dev relay on loopback answers
+ * perfectly while the browser insists it is offline (airplane mode, a `ws://`
+ * dev box, a phone with Wi-Fi off but the app served from localhost). Pausing
+ * the ladder for that would be the same class of lie in the other direction,
+ * so loopback always counts as reachable.
+ */
+export function isLoopbackUrl(url: string): boolean {
+  return /^(wss?|https?):\/\/(localhost|127\.0\.0\.1|\[::1\])(:\d+)?(\/|$)/i.test(url);
+}
 
 /** §6.6: a socket is session-scoped — hidden for this long means disconnect. */
 export const HIDDEN_DISCONNECT = 20_000;
@@ -201,6 +272,12 @@ export interface SyncEngineOptions {
   drainInterval?: number;
   /** Test seam: §15.4's 30s blob timeout. */
   blobTimeout?: number;
+  /** Test seam: `MAX_ATTEMPTS`'s retry cap. */
+  maxAttempts?: number;
+  /** Test seam: `CONNECT_TIMEOUT`'s dial deadline. */
+  connectTimeout?: number;
+  /** Test seam: `CATCHUP_TIMEOUT`'s answer deadline. */
+  catchupTimeout?: number;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -237,6 +314,9 @@ export class SyncEngine {
   private readonly auditInterval: number;
   private readonly drainInterval: number;
   private readonly blobTimeout: number;
+  private readonly maxAttempts: number;
+  private readonly connectTimeout: number;
+  private readonly catchupTimeout: number;
 
   private room: Room | null = null;
   private socket: SocketLike | null = null;
@@ -244,8 +324,14 @@ export class SyncEngine {
   private presence: string[] = [];
   private status: SyncStatus = "offline";
   private attempt = 0;
+  /** Set by the host from `navigator.onLine` + the online/offline events. A
+   *  device with no network is not a failed relay, and the ladder must not
+   *  spend attempts on dials that could not have worked. */
+  private deviceOnline = true;
   private stopped = true;
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
+  /** The dial deadline. See `CONNECT_TIMEOUT`. */
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
   /** True while a dial is in flight, so a retry and a `resume()` cannot both
    *  open a socket. */
   private connecting = false;
@@ -255,6 +341,12 @@ export class SyncEngine {
   private frameQueue: Promise<void> = Promise.resolve();
 
   private readonly collectors = new Map<string, CatchupCollector>();
+  /** requestId → its answer deadline (see `CATCHUP_TIMEOUT`). */
+  private readonly catchupTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** When a peer last proved it is talking to us (a verified envelope). The
+   *  catch-up deadline uses it to tell "nobody answered" from "this peer is
+   *  answering, just not with catch-up data". */
+  private lastPeerContact = 0;
   /** connId → the high-water marks that peer advertised in its last audit. */
   private readonly highWater = new Map<string, Record<string, number>>();
 
@@ -289,14 +381,43 @@ export class SyncEngine {
     this.auditInterval = options.auditInterval ?? AUDIT_INTERVAL;
     this.drainInterval = options.drainInterval ?? DRAIN_INTERVAL;
     this.blobTimeout = options.blobTimeout ?? BLOB_TIMEOUT;
+    this.maxAttempts = options.maxAttempts ?? MAX_ATTEMPTS;
+    this.connectTimeout = options.connectTimeout ?? CONNECT_TIMEOUT;
+    this.catchupTimeout = options.catchupTimeout ?? CATCHUP_TIMEOUT;
   }
 
   get currentStatus(): SyncStatus {
     return this.status;
   }
 
+  /**
+   * The OTHER devices on the live connection.
+   *
+   * `presence` is the relay's raw member list and INCLUDES our own connection:
+   * the relay sends presence to every member by design (`registry.py`'s
+   * `broadcast_presence`), and the responder ladder needs to see ourselves in it
+   * (`responderLadder` walks `presence`, and `covers()` compares our high-water
+   * mark against the requester's cursors).
+   *
+   * Every other consumer wants PEERS, and conflating the two was a real defect:
+   * a shelf with nobody else in it sent its catch-up request to its own
+   * connection, the ladder elected no responder (we do not "cover" our own
+   * cursors, so `covers()` is false), no reply ever arrived, and the badge sat
+   * in "syncing" forever on a profile that had never been shared.
+   */
+  get peers(): readonly string[] {
+    if (this.connId === null) return this.presence;
+    return this.presence.filter((connId) => connId !== this.connId);
+  }
+
   get members(): readonly string[] {
-    return this.presence;
+    return this.peers;
+  }
+
+  /** Failed dials since the last success or reset. Exposed so the dev panel and
+   *  the tests can tell "still trying" from "given up". */
+  get attempts(): number {
+    return this.attempt;
   }
 
   get connectionId(): string | null {
@@ -376,6 +497,7 @@ export class SyncEngine {
       clearTimeout(this.hiddenTimer);
       this.hiddenTimer = null;
     }
+    this.clearConnectTimer();
     if (this.auditTimer !== null) {
       clearTimeout(this.auditTimer);
       this.auditTimer = null;
@@ -386,6 +508,12 @@ export class SyncEngine {
     }
     for (const timer of this.pendingServe.values()) clearTimeout(timer);
     this.pendingServe.clear();
+    // In-flight catch-up requests die with the connection: their requests named
+    // connectionIds that no longer exist, and an unanswered one would otherwise
+    // fire `waiting-peer` on a room that has just reconnected.
+    for (const timer of this.catchupTimers.values()) clearTimeout(timer);
+    this.catchupTimers.clear();
+    this.collectors.clear();
   }
 
   // ── Session lifecycle (§6.6, §7.1) ───────────────────────────────────────
@@ -399,6 +527,9 @@ export class SyncEngine {
    * watches visibility misses the most common mobile resume.
    */
   resume(): void {
+    // A tab coming back, or the badge's "Try again", is a fresh start: the
+    // ladder that was spent belongs to the previous attempt's network.
+    this.attempt = 0;
     if (this.hiddenTimer !== null) {
       clearTimeout(this.hiddenTimer);
       this.hiddenTimer = null;
@@ -433,6 +564,43 @@ export class SyncEngine {
     unref(this.hiddenTimer);
   }
 
+  /**
+   * The browser's view of the network, pushed by the host.
+   *
+   * Going offline does NOT tear the socket down: an open socket is better
+   * evidence than `navigator.onLine`, and a loopback relay answers regardless.
+   * What it does is stop the ladder from spending attempts on dials that cannot
+   * connect — the state the badge shows as "No network" instead of "Can't
+   * reach the relay (1006)", which blamed the relay for a phone in a lift.
+   */
+  setDeviceOnline(online: boolean): void {
+    if (this.deviceOnline === online) return;
+    this.deviceOnline = online;
+    if (!online) {
+      if (this.retryTimer !== null) {
+        clearTimeout(this.retryTimer);
+        this.retryTimer = null;
+      }
+      if (this.socket === null && !this.stopped) this.setStatus("device-offline");
+      return;
+    }
+    // Back online: the failures that filled the ladder were network failures, so
+    // it restarts from the top and dials at once instead of waiting out a
+    // backoff the user cannot see.
+    this.attempt = 0;
+    if (!this.stopped && this.socket === null) this.background(this.connect());
+  }
+
+  /** Could a dial plausibly succeed right now? */
+  private canDial(): boolean {
+    if (this.deviceOnline) return true;
+    // An open socket is its own evidence, and loopback is reachable with no
+    // network at all (`isLoopbackUrl`). Only a real dial to a real host on a
+    // device that says it has no network is pointless.
+    if (this.socket !== null) return true;
+    return isLoopbackUrl(this.room?.relayUrl ?? this.defaultRelayUrl ?? "");
+  }
+
   private teardown(code: number, reason: string): void {
     const socket = this.socket;
     this.socket = null;
@@ -448,6 +616,14 @@ export class SyncEngine {
     }
     for (const timer of this.pendingServe.values()) clearTimeout(timer);
     this.pendingServe.clear();
+    // The session is over: its dial deadline and its in-flight catch-up
+    // requests all named a connection that no longer exists. Without this, a
+    // timer firing after teardown schedules a stray retry (the connect timer)
+    // or reports `waiting-peer` for a request whose peers are already gone.
+    this.clearConnectTimer();
+    for (const timer of this.catchupTimers.values()) clearTimeout(timer);
+    this.catchupTimers.clear();
+    this.collectors.clear();
     if (!socket) return;
     socket.onopen = null;
     socket.onmessage = null;
@@ -504,6 +680,15 @@ export class SyncEngine {
       return;
     }
 
+    if (!this.deviceOnline && !isLoopbackUrl(relayUrl)) {
+      // Nothing to dial: the BROWSER has no network. This is not a relay
+      // failure, and the ladder must not spend an attempt on it — the `online`
+      // event resumes at once, and the badge says "No network" instead of
+      // blaming the relay with a 1006.
+      this.setStatus("device-offline");
+      return;
+    }
+
     this.setStatus("connecting");
     const connId = this.randomUUID();
     this.connId = connId;
@@ -517,7 +702,23 @@ export class SyncEngine {
     }
     this.socket = socket;
 
+    // A dial that never answers must not be waited on forever (CONNECT_TIMEOUT):
+    // no  and no  means no retry is ever scheduled, so the cap
+    // could never be reached and the badge said "Connecting…" indefinitely.
+    this.clearConnectTimer();
+    this.connectTimer = setTimeout(() => {
+      this.connectTimer = null;
+      this.onClose?.(1006, "connect-timeout");
+      this.teardown(1006, "connect-timeout");
+      this.handleClose(1006);
+    }, this.connectTimeout);
+    unref(this.connectTimer);
+
     socket.onopen = () => {
+      // A dial that worked clears the ladder: the failures before it were
+      // network failures, not a misconfigured relay.
+      this.clearConnectTimer();
+      this.attempt = 0;
       void this.sendHello(room, connId);
     };
     socket.onmessage = (event) => {
@@ -657,9 +858,29 @@ export class SyncEngine {
     this.scheduleRetry();
   }
 
+  private clearConnectTimer(): void {
+    if (this.connectTimer !== null) {
+      clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
+  }
+
   private scheduleRetry(): void {
     if (this.stopped) return;
-    this.setStatus("offline");
+    if (!this.canDial()) {
+      this.setStatus("device-offline");
+      return;
+    }
+    // The cap is checked BEFORE scheduling, so `attempts` counts real dials and
+    // "given up" means the ladder really was spent.
+    if (this.attempt >= this.maxAttempts) {
+      this.setStatus("exhausted");
+      return;
+    }
+    // "Reconnecting" rather than "offline": the ladder is alive, the code is
+    // kept in the detail, and the label no longer flashes red for the few
+    // milliseconds between a failure and the next dial.
+    this.setStatus("reconnecting");
     const delay = backoffDelay(this.attempt, this.random);
     this.attempt += 1;
     if (this.retryTimer !== null) clearTimeout(this.retryTimer);
@@ -717,25 +938,68 @@ export class SyncEngine {
   // ── Catch-up ─────────────────────────────────────────────────────────────
 
   /**
-   * Ask EVERY presence member for what we are missing.
+   * Ask EVERY peer for what we are missing.
    *
    * Fan-out is for the request only; the replies are elected by the responder.
    * A single named peer may be stale and answer "complete" while missing
    * history (audit-2 N12).
+   *
+   * A room with no peers asks nobody: a request addressed to our own connection
+   * is a self-echo no responder can serve (`peers`, above), and entering
+   * "syncing" for it is what made an unshared shelf look permanently busy.
    */
   async requestCatchup(): Promise<string | null> {
     const room = await this.currentRoom();
-    if (!room || this.presence.length === 0) return null;
+    const peers = this.peers;
+    if (!room || peers.length === 0) return null;
 
     const requestId = this.randomUUID();
     const request = buildCatchupRequest(room, requestId, this.deviceId);
     this.collectors.set(requestId, new CatchupCollector(requestId, this.now));
+    this.armCatchupTimeout(requestId);
     this.setStatus("syncing");
 
-    for (const connId of this.presence) {
+    for (const connId of peers) {
       await this.sendEnvelope("catchup-request", request, connId);
     }
     return requestId;
+  }
+
+  /**
+   * (Re)arm the answer deadline for one request.
+   *
+   * On expiry the request is abandoned: the collector is dropped (a partial
+   * range cannot be verified, so keeping it is a leak with a lie on top) and the
+   * room reports `waiting-peer` instead of `syncing`. §6.7's own wording is
+   * "waiting for a peer — open your other device", and the badge picks between
+   * "No peer to sync" and "Waiting for a peer" from the live member list.
+   */
+  private armCatchupTimeout(requestId: string): void {
+    this.clearCatchupTimeout(requestId);
+    const timer = setTimeout(() => {
+      this.catchupTimers.delete(requestId);
+      if (!this.collectors.delete(requestId)) return;
+      if (this.collectors.size > 0) return;
+      // A timeout never downgrades `attention`: a contradiction is a stronger
+      // fact than "nobody replied within 20s".
+      if (this.status !== "syncing" && this.status !== "waiting-peer") return;
+      // "Nobody answered" and "this peer is answering, just not with catch-up
+      // data" are different facts. Live ops arriving from a peer prove contact,
+      // and reporting `waiting-peer` over a working session was the report
+      // "the system can sync to each other but the status said waiting for a
+      // peer". The audit still reconciles history every ~5 min, so `synced` here
+      // is a claim about contact, not about a verified digest.
+      this.setStatus(this.now() - this.lastPeerContact <= this.catchupTimeout ? "synced" : "waiting-peer");
+    }, this.catchupTimeout);
+    unref(timer);
+    this.catchupTimers.set(requestId, timer);
+  }
+
+  private clearCatchupTimeout(requestId: string): void {
+    const timer = this.catchupTimers.get(requestId);
+    if (timer === undefined) return;
+    clearTimeout(timer);
+    this.catchupTimers.delete(requestId);
   }
 
   /** The collector for a request, for tests and for the status badge. */
@@ -778,26 +1042,53 @@ export class SyncEngine {
     const body = await open(room.roomKey, parsed);
     if (body === null) return;
 
+    // A verified envelope from a peer IS contact: the AEAD tag proves somebody
+    // who holds the room key just talked to us. Recorded before dispatch so a
+    // handler that throws still counts the proof.
+    this.lastPeerContact = this.now();
+
     await this.dispatch(parsed, body);
     this.onEnvelope?.(parsed.kind, body, parsed.from);
+
+    // Contact while `waiting-peer` is a contradiction: the shelf is exchanging
+    // changes with that peer, so the badge must stop claiming nobody answers.
+    // Without this, live ops flowed both ways while the room insisted it was
+    // waiting for a peer — a status that lies about the work it is doing.
+    if (this.status === "waiting-peer" && this.collectors.size === 0) this.setStatus("synced");
   }
 
   private handlePresence(frame: Record<string, unknown>): void {
     const members = frame.members;
     if (!Array.isArray(members)) return;
     this.presence = members.filter((m): m is string => typeof m === "string");
+    const peers = this.peers;
     // A newcomer means there may be history we do not have. Asking on every
     // presence change is cheap (one sealed frame per member) and is what makes
     // a fresh device converge without a manual sync button.
-    if (this.presence.length > 0) {
+    if (peers.length > 0) {
       this.background(this.requestCatchup());
+      // The roster chain is not in the ops log (§5.6), so a member that missed
+      // the owner's one-shot epoch broadcast kept a one-device roster forever.
+      // Ask the room for a newer head on every presence change; the answer is
+      // owner-signed, so who serves it does not matter.
+      void this.requestRoster().catch(() => {
+        /* the next presence change asks again */
+      });
       // And push what we have: a peer appearing is the first moment a send can
       // succeed, so waiting for the drain timer would delay the first op by a
       // whole interval for no reason.
       void this.drainOutbox().catch(() => {
         /* the timer retries */
       });
+      return;
     }
+
+    // Nobody else is here, so there is nothing to fetch and nothing to push.
+    // The presence frame still proves we are IN the room (the relay sends it on
+    // join), which is what makes `synced` honest: a local-only shelf reaches a
+    // terminal state instead of "connecting" forever. A collector already in
+    // flight is left alone — its settle timer or its timeout owns the outcome.
+    if (this.collectors.size === 0) this.setStatus("synced");
   }
 
   private async dispatch(envelope: Envelope, body: unknown): Promise<void> {
@@ -828,7 +1119,7 @@ export class SyncEngine {
         return;
       }
       case "control": {
-        await this.handleControl(body);
+        await this.handleControl(envelope, body);
         return;
       }
       case "blob-request": {
@@ -956,7 +1247,7 @@ export class SyncEngine {
     }
   }
 
-  private async handleControl(body: unknown): Promise<void> {
+  private async handleControl(envelope: Envelope, body: unknown): Promise<void> {
     if (!isRecord(body)) return;
 
     // §6.7's signed room control. A body that is not a well-formed op is
@@ -979,11 +1270,62 @@ export class SyncEngine {
       return;
     }
 
+    if (body.type === "roster-request") {
+      await this.answerRosterRequest(envelope, body);
+      return;
+    }
+
     if (body.type !== "catchup-started") return;
     const requestId = body.requestId;
     if (typeof requestId !== "string") return;
     this.noteStarted(requestId);
     this.cancelServe(requestId);
+  }
+
+  /**
+   * Ask the room for a roster chain head newer than ours.
+   *
+   * The gap this closes is measured in the UI: a device that joins gets the
+   * QR's epoch-1 anchor, and the owner's `admitPeer` mints epoch 2 and
+   * BROADCASTS it once. Control ops are not in the ops log (§5.6), so a member
+   * that was not connected at that instant kept a roster naming only the owner —
+   * "DEVICES ON THIS SHELF (1)" with itself missing — for as long as it stayed
+   * open. Asking on every presence change is one small sealed frame and makes
+   * the chain self-healing; the reply is owner-signed either way, so no trust is
+   * added by who answers.
+   */
+  async requestRoster(): Promise<boolean> {
+    const room = await this.currentRoom();
+    if (!room || this.peers.length === 0) return false;
+    return this.sendEnvelope("control", {
+      type: "roster-request",
+      epoch: room.rosterEpoch ?? 1,
+      deviceId: this.deviceId,
+    });
+  }
+
+  /** Answer a peer's roster request with our head, if it is newer than theirs. */
+  private async answerRosterRequest(envelope: Envelope, body: Record<string, unknown>): Promise<void> {
+    const from = envelope.from;
+    if (typeof from !== "string") return;
+    const room = await this.currentRoom();
+    if (!room) return;
+    const theirEpoch = typeof body.epoch === "number" ? body.epoch : 1;
+    const head = (room.rosterChain ?? []).reduce<{ epoch: number; members: RosterMember[]; sig: string } | null>(
+      (best, entry) => (best === null || entry.epoch > best.epoch ? entry : best),
+      null,
+    ) ?? room.rosterAnchor ?? null;
+    if (head === null || head.epoch <= theirEpoch) return;
+    const signer = room.rosterAnchor?.members.find((member) => member.role === "owner")?.deviceId;
+    if (signer === undefined) return;
+    await this.sendEnvelope(
+      "control",
+      {
+        type: "control-op",
+        op: { kind: "roster-epoch", roomId: room.roomId, signer, epoch: head.epoch, members: head.members, sig: head.sig },
+      },
+      from,
+    );
   }
 
   /**
@@ -1035,7 +1377,8 @@ export class SyncEngine {
    */
   async requestBlob(hash: string): Promise<string | null> {
     const room = this.room;
-    if (!room || this.presence.length === 0) return null;
+    const peers = this.peers;
+    if (!room || peers.length === 0) return null;
 
     // One outstanding transfer per room (§6.6): a second request for a hash
     // already in flight would double the memory for no gain.
@@ -1047,7 +1390,7 @@ export class SyncEngine {
     this.transfers.set(requestId, new BlobTransfer(requestId, hash, this.now));
 
     const request: BlobRequest = { requestId, hash, deviceId: this.deviceId };
-    for (const connId of this.presence) {
+    for (const connId of peers) {
       await this.sendEnvelope("blob-request", request, connId);
     }
 
@@ -1142,14 +1485,22 @@ export class SyncEngine {
       // start a fresh one — "restartable" is the step's own word for this, and
       // a collector that stays broken forever is a room that never converges.
       this.collectors.delete(reply.requestId);
+      this.clearCatchupTimeout(reply.requestId);
       this.background(this.requestCatchup());
       return;
     }
     if (result === "contradiction") {
+      this.clearCatchupTimeout(reply.requestId);
       this.setStatus("attention");
       return;
     }
-    if (result !== "end") return;
+    if (result !== "end") {
+      // A live transfer: push the deadline out, so a slow but healthy reply is
+      // not abandoned half-way while a silent one still is.
+      this.armCatchupTimeout(reply.requestId);
+      return;
+    }
+    this.clearCatchupTimeout(reply.requestId);
 
     // The end marker carries the responder's CURSORS (audit-2 N8): ops alone
     // are a delivery proof, cursors are the adoption proof the outbox needs.
@@ -1174,7 +1525,13 @@ export class SyncEngine {
     // Completion waits SETTLE: a contradiction arriving inside the window
     // re-opens the room, and media GC must not run before it closes.
     const settleTimer = setTimeout(() => {
-      if (collector.isComplete(this.now())) this.setStatus("synced");
+      if (!collector.isComplete(this.now())) return;
+      // Prune the finished request: `collectors` is the set of requests IN
+      // FLIGHT, and it gates both the "\`waiting-peer\`" timeout and the
+      // "nobody else is here" transition. A completed collector left in the map
+      // made both of those read as if history were still streaming in.
+      this.collectors.delete(reply.requestId);
+      if (this.collectors.size === 0) this.setStatus("synced");
     }, SETTLE);
     unref(settleTimer);
   }

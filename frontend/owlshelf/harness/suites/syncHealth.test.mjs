@@ -34,6 +34,7 @@ function fakeClient(overrides = {}) {
         pendingRelayUrl: null,
         status: "synced",
         peers: ["c1"],
+        shared: true,
         ops: 3,
         running: true,
         lastClose: null,
@@ -84,6 +85,45 @@ export default {
           assertEqual(snapshot.status, "synced", "status carried");
           assertDeepEqual(snapshot.peers, ["c1"], "peers carried");
           assertEqual(client.calls.roomInfo, 1, "asked once");
+        } finally {
+          store.dispose();
+        }
+      },
+    },
+    {
+      name: "a shelf nobody has joined says 'Local only', not 'Syncing…'",
+      async run() {
+        // The defect:  from the relay includes this device's OWN
+        // connection, so an unshared shelf asked itself for catch-up, elected
+        // no responder, and sat in "syncing" forever. A state that can never
+        // finish is not a status, it is a spinner with a lie on it.
+        const client = fakeClient({ peers: [], shared: false, status: "synced" });
+        const store = createSyncHealthStore({ getClient: async () => client });
+        try {
+          await store.refresh(ROOM);
+          const snapshot = store.get(ROOM);
+          assertEqual(snapshot.label, "Local only", "label");
+          assertEqual(snapshot.tone, "ok", "calm, not a warning");
+          assertEqual(snapshot.shared, false, "the roster bit is carried");
+          assert(snapshot.detail.includes("only on this device"), "the detail says why");
+        } finally {
+          store.dispose();
+        }
+      },
+    },
+    {
+      name: "a status event keeps the room's shared bit",
+      async run() {
+        // The event carries status/peers/lastClose, never the roster; a badge
+        // that dropped  on the first event would flip a local-only
+        // shelf to "Up to date" the moment it reconnected.
+        const client = fakeClient({ peers: [], shared: false, status: "synced" });
+        const store = createSyncHealthStore({ getClient: async () => client });
+        try {
+          store.subscribe(() => {});
+          await store.refresh(ROOM);
+          client.push({ kind: "sync-status", roomId: ROOM, status: "synced", lastClose: null });
+          assertEqual(store.get(ROOM).label, "Local only", "still local only");
         } finally {
           store.dispose();
         }

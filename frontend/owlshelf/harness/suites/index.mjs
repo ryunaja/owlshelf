@@ -13,6 +13,9 @@ import capture from "./capture.test.mjs";
 import mediaUrl from "./mediaUrl.test.mjs";
 import blobDemand from "./blobDemand.test.mjs";
 import canonical from "./canonical.test.mjs";
+import exportFormat from "./exportFormat.test.mjs";
+import legacyNotice from "./legacyNotice.test.mjs";
+import backup from "./backup.test.mjs";
 import envelope from "./envelope.test.mjs";
 import reduce from "./reduce.test.mjs";
 import cmd from "./cmd.test.mjs";
@@ -44,6 +47,9 @@ export const suites = [
   mediaUrl,
   blobDemand,
   canonical,
+  exportFormat,
+  legacyNotice,
+  backup,
   envelope,
   reduce,
   cmd,

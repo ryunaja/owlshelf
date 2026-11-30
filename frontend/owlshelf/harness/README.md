@@ -48,7 +48,7 @@ print, followed by a per-test tally (`failed 3/30`).
 hlc — persisted, validated, unmasked (§6.2)
   PASS  mint: a wall clock past ts takes the wall time and resets the counter
   ...
-0 failed / 449 checks
+0 failed / 493 checks
 ```
 
 Each line names the plan section or the audit finding it pins. A finding id in
@@ -79,6 +79,7 @@ and the retry timer must not float a `connect()` whose `readRoom` can throw
 | `blobDemand.test.mjs` | §6.6, §8.1 | the pull side of media sync: a demand reaches the fetcher, the cooldown is per `(roomId, hash)`, an arrival clears it, and a stale unsubscribe cannot disarm a newer fetcher |
 | `canonical.test.mjs` | §15.1 | `u8`/`u32be`/`u64be`/`lp`/`concat`, `canonicalJson` key order, `associatedData`, `endDigest`, `auditDigest` |
 | `envelope.test.mjs` | §6.6 | AES-256-GCM seal/open, the three gates (socket room, `matchesRoom`, AEAD tag), nonce freshness, AD binding |
+| `exportFormat.test.mjs` | §15.9 | the export CONTAINER: PBKDF2-600k header readable before the key, per-path AAD (a swapped section must fail the tag, not restore into the wrong room), undeclared/missing/truncated entries refused, `logMode` carried |
 | `reduce.test.mjs` | §6.4 | total order, permutation convergence, tombstones, dedup-before-clock, quarantine slots, contiguous cursors, derived conflicts, the two index regressions |
 | `cmd.test.mjs` | §6.3 | one transaction per command, `cmdId` idempotency, commit-gated ack, same-room and cross-room moves, partial moves splitting the row, the blob copied room-scoped, a bulk move reporting per item, colliding mint |
 | `live.test.mjs` | §6.5 | a remote op repaints a live query with no command and no refetch |

@@ -133,7 +133,10 @@ export default {
           assertEqual(room.keyGen, 1, "the generation came across");
           assertEqual(room.roomKey, ROOM_KEY, "the key came across");
           assertEqual(room.relayUrl, RELAY, "the relay came across");
-          assertEqual(room.migration, "promoted", "already migrated");
+          assert(
+            room.roster.some((member) => member.role === "owner"),
+            "the exported roster came across with its owner",
+          );
 
           const profile = await db.table("profiles").get(ROOM_A);
           assert(profile, "the profile row exists");

@@ -11,15 +11,19 @@ import {
   BACKOFF_BASE,
   BACKOFF_MAX,
   CLOSE,
+  MAX_ATTEMPTS,
   SyncEngine,
   backoffDelay,
   closeAction,
+  isLoopbackUrl,
 } from "../../src/lib/sync.ts";
 import { RESPONDER_SUPPRESS } from "../../src/lib/catchup.ts";
 import { NEGATIVE_SEQ } from "../../src/lib/blob.ts";
 import { localAuditDigest } from "../../src/lib/audit.ts";
 import { bytesToB64, open, seal } from "../../src/lib/envelope.ts";
 import { sha256Hex } from "../../src/lib/hash.ts";
+import { getDeviceKeys } from "../../src/lib/keys.ts";
+import { mintEpoch } from "../../src/lib/roster.ts";
 import { assert, assertDeepEqual, assertEqual } from "../lib/assert.mjs";
 import { withDb } from "../lib/db.mjs";
 import { DEVICE_A, DEVICE_B, ROOM_A, ROOM_KEY, makeOp, seedRoom } from "../lib/fixtures.mjs";
@@ -284,7 +288,7 @@ export default {
       },
     },
     {
-      name: "an empty presence sends nothing",
+      name: "an empty presence sends nothing and reaches a terminal state",
       async run() {
         await withDb(async (db) => {
           await seedRoom(db, { relayUrl: RELAY });
@@ -301,6 +305,188 @@ export default {
             0,
             "no request",
           );
+          // Nothing to fetch and nobody to push to: the room is IN (presence
+          // only arrives after the join), so staying "connecting" forever would
+          // be a spinner that never resolves on a local-only shelf.
+          assertEqual(engine.currentStatus, "synced", "nothing to do, and it says so");
+        });
+      },
+    },
+    {
+      name: "a presence naming only our OWN connection is not a peer",
+      async run() {
+        // The relay broadcasts presence to every member INCLUDING the one that
+        // just joined, so  always contains our own connectionId. Before
+        // , an unshared shelf fanned its catch-up request out to ITSELF,
+        // the responder ladder elected nobody (our high-water mark does not
+        // "cover" our own cursors), no reply ever arrived, and the badge sat in
+        // "syncing" for as long as the tab was open.
+        await withDb(async (db) => {
+          await seedRoom(db, { relayUrl: RELAY });
+          const { engine, sockets } = makeEngine(db);
+          await engine.start();
+          sockets[0].open();
+          await tick();
+
+          const self = engine.connectionId;
+          assert(typeof self === "string", "we know our own connection id");
+          sockets[0].deliver({ type: "presence", members: [self] });
+          await tick();
+
+          assertEqual(
+            sockets[0].sent.filter((f) => f.kind === "catchup-request").length,
+            0,
+            "nobody to ask",
+          );
+          assertEqual(engine.members.length, 0, "members are PEERS, not presence");
+          assertEqual(engine.currentStatus, "synced", "terminal");
+        });
+      },
+    },
+    {
+      name: "loopback is recognised as reachable with no network at all",
+      async run() {
+        assert(isLoopbackUrl("ws://localhost:8080/ws"), "localhost");
+        assert(isLoopbackUrl("ws://127.0.0.1:8000/ws"), "ipv4 loopback");
+        assert(isLoopbackUrl("wss://[::1]/ws"), "ipv6 loopback");
+        assert(!isLoopbackUrl("wss://relay.example.com/ws"), "a real host");
+        assert(!isLoopbackUrl("ws://localhost.evil.test/ws"), "not a substring match");
+      },
+    },
+    {
+      name: "the retry ladder gives up after maxAttempts and waits for a human",
+      async run() {
+        // Unbounded retrying was wrong in both directions: a phone dialled a
+        // dead relay every 30s forever, and a user who fixed the relay had no
+        // way to say "now". The cap is what makes "Try again" mean something.
+        await withDb(async (db) => {
+          await seedRoom(db, { relayUrl: RELAY });
+          const { engine, sockets, statuses } = makeEngine(db, { maxAttempts: 2 });
+          await engine.start();
+          await tick();
+
+          for (let i = 0; i < 3; i += 1) {
+            const socket = sockets[i];
+            assert(socket !== undefined, "a dial happened for attempt " + i);
+            socket.fail(1006);
+            await tick();
+          }
+
+          assertEqual(engine.currentStatus, "exhausted", "stopped retrying");
+          assertEqual(engine.attempts, 2, "two attempts spent, not three");
+          assertEqual(sockets.length, 3, "the first dial plus two retries");
+          assert(statuses.includes("exhausted"), "the transition is announced");
+
+          // The lever: resume() restarts the ladder from zero.
+          engine.resume();
+          await tick();
+          assertEqual(sockets.length, 4, "resume dials again");
+          assertEqual(engine.attempts, 0, "the ladder is reset");
+        });
+      },
+    },
+    {
+      name: "a dial that never opens is timed out, not waited on forever",
+      async run() {
+        // The reported symptom: "waited a few minutes and it still said
+        // connecting". A socket that never opens and never closes produced no
+        // close, so no retry was scheduled and the cap could never be reached.
+        // `CONNECT_TIMEOUT` is what makes that state bounded.
+        await withDb(async (db) => {
+          await seedRoom(db, { relayUrl: RELAY });
+          const { engine, sockets } = makeEngine(db, {
+            maxAttempts: 1,
+            connectTimeout: 10,
+          });
+          await engine.start();
+          // Deliberately NEVER call sockets[0].open(): a black-holed dial.
+          await tick(60);
+
+          assert(sockets[0].closed !== null, "the dead dial was torn down");
+          assert(sockets.length >= 2, "and the ladder moved on");
+          assertEqual(engine.currentStatus, "exhausted", "two dead dials spend the cap");
+        });
+      },
+    },
+    {
+      name: "a failed dial reads as reconnecting, not as an error that flashes",
+      async run() {
+        // `offline` is terminal; a scheduled retry is not. Reporting it as
+        // offline made the red label appear for the few milliseconds before the
+        // next dial, which reads as flicker rather than as information.
+        await withDb(async (db) => {
+          await seedRoom(db, { relayUrl: RELAY });
+          // A near-maximal jitter keeps the next dial out of this test's window.
+          const { engine, sockets } = makeEngine(db, { random: () => 0.99 });
+          await engine.start();
+          await tick();
+          sockets[0].fail(1006);
+          await tick();
+
+          assertEqual(engine.currentStatus, "reconnecting", "the ladder is alive");
+          assertEqual(sockets.length, 1, "no second dial yet");
+          engine.resume();
+        });
+      },
+    },
+    {
+      name: "a device with no network does not spend the ladder",
+      async run() {
+        await withDb(async (db) => {
+          await seedRoom(db, { relayUrl: RELAY });
+          const { engine, sockets } = makeEngine(db, { maxAttempts: MAX_ATTEMPTS });
+          await engine.start();
+          await tick();
+
+          engine.setDeviceOnline(false);
+          sockets[0].fail(1006);
+          await tick();
+
+          assertEqual(engine.currentStatus, "device-offline", "says what it is");
+          assertEqual(engine.attempts, 0, "nothing charged to the relay");
+          assertEqual(sockets.length, 1, "no redial while offline");
+
+          engine.setDeviceOnline(true);
+          await tick();
+          assertEqual(sockets.length, 2, "back online dials at once");
+        });
+      },
+    },
+    {
+      name: "an offline browser still dials a dev relay on loopback",
+      async run() {
+        await withDb(async (db) => {
+          await seedRoom(db, { relayUrl: "ws://localhost:8080/ws" });
+          const { engine, sockets } = makeEngine(db, { maxAttempts: 2 });
+          engine.setDeviceOnline(false);
+          await engine.start();
+          await tick();
+          assertEqual(sockets.length, 1, "localStorage-free loopback answers");
+          assertEqual(engine.attempts, 0, "no retry needed");
+        });
+      },
+    },
+    {
+      name: "a catch-up request nobody answers ends at 'waiting for a peer'",
+      async run() {
+        // §6.7 mandates this deadline (CATCHUP_FIRST_REPLY_TIMEOUT, 20s) and the
+        // code did not have it: a silent peer left the badge at "Syncing…" for
+        // as long as the tab was open. A state that cannot end is the same
+        // defect as an unbounded retry ladder.
+        await withDb(async (db) => {
+          await seedRoom(db, { relayUrl: RELAY });
+          const { engine, sockets } = makeEngine(db, { catchupTimeout: 50 });
+          await engine.start();
+          sockets[0].open();
+          await tick();
+
+          sockets[0].deliver({ type: "presence", members: ["conn-9"] });
+          await tick(5);
+          assertEqual(engine.currentStatus, "syncing", "it asked");
+
+          await tick(80);
+          assertEqual(engine.currentStatus, "waiting-peer", "and then stopped claiming to sync");
+          assertEqual(engine.members.length, 1, "the peer is still there, just silent");
         });
       },
     },
@@ -433,7 +619,7 @@ export default {
           await tick();
 
           sockets[0].fail(CLOSE.TRY_LATER);
-          assertEqual(engine.currentStatus, "offline", "offline while waiting");
+          assertEqual(engine.currentStatus, "reconnecting", "waiting, and saying so");
           assertEqual(sockets.length, 1, "not yet reconnected");
 
           await tick(60);
@@ -459,6 +645,132 @@ export default {
           assertEqual(engine.currentStatus, "offline", "offline");
           assertDeepEqual(engine.members, [], "presence cleared");
           assertEqual(engine.connectionId, null, "connId cleared");
+        });
+      },
+    },
+    {
+      name: "live ops from a peer mean the room is not waiting for anyone",
+      async run() {
+        // The report: "the system can sync to each other but the status said
+        // waiting for a peer". A peer that keeps sending ops is a peer that is
+        // answering; the badge may not claim silence just because the catch-up
+        // request went unanswered.
+        await withDb(async (db) => {
+          await seedRoom(db, { relayUrl: RELAY });
+          const { engine, sockets } = makeEngine(db, { catchupTimeout: 50 });
+          await engine.start();
+          sockets[0].open();
+          await tick();
+
+          sockets[0].deliver({ type: "presence", members: ["conn-9"] });
+          await tick(5);
+          assertEqual(engine.currentStatus, "syncing", "it asked for history");
+
+          // The peer talks, but not with catch-up data.
+          const op = makeOp({ opId: "op-live", deviceId: DEVICE_B, authorSeq: 1 });
+          const envelope = await seal(ROOM_KEY, ROOM_A, 1, "op", op, { to: "conn-1" });
+          sockets[0].deliver({ ...envelope, from: "conn-9" });
+          await tick();
+
+          await tick(80);
+          assertEqual(engine.currentStatus, "synced", "contact beats the deadline");
+        });
+      },
+    },
+    {
+      name: "a device asks the room for a roster head it missed",
+      async run() {
+        // Control ops are not in the ops log (§5.6), so the owner's one-shot
+        // epoch-2 broadcast is all a member ever gets. Miss it and the shelf
+        // showed "DEVICES ON THIS SHELF (1)" — the owner — with itself missing,
+        // for as long as the tab stayed open. Asking on presence makes the chain
+        // self-healing.
+        await withDb(async (db) => {
+          await seedRoom(db, { relayUrl: RELAY });
+          const { engine, sockets } = makeEngine(db);
+          await engine.start();
+          sockets[0].open();
+          await tick();
+
+          sockets[0].deliver({ type: "presence", members: ["conn-9"] });
+          await tick();
+
+          const asks = sockets[0].sent.filter((frame) => frame.kind === "control");
+          assertEqual(asks.length, 1, "one roster request");
+          const body = await open(ROOM_KEY, asks[0]);
+          assertEqual(body.type, "roster-request", "its shape");
+          assertEqual(body.epoch, 1, "naming the head it already has");
+        });
+      },
+    },
+    {
+      name: "a newer roster head is served to a peer that asks for it",
+      async run() {
+        await withDb(async (db) => {
+          const keys = await getDeviceKeys(db);
+          const anchor = await mintEpoch(ROOM_A, DEVICE_A, keys.priv, 1, [
+            { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
+          ]);
+          const two = await mintEpoch(ROOM_A, DEVICE_A, keys.priv, 2, [
+            { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
+            { deviceId: DEVICE_B, role: "member", addedAt: 1 },
+          ]);
+          await seedRoom(db, {
+            relayUrl: RELAY,
+            ownerPub: keys.pub,
+            rosterAnchor: anchor,
+            rosterEpoch: 2,
+            roster: two.members,
+            rosterChain: [anchor, two],
+          });
+          const { engine, sockets } = makeEngine(db);
+          await engine.start();
+          sockets[0].open();
+          await tick();
+
+          const ask = await seal(
+            ROOM_KEY,
+            ROOM_A,
+            1,
+            "control",
+            { type: "roster-request", epoch: 1, deviceId: DEVICE_B },
+            { to: "conn-1" },
+          );
+          sockets[0].deliver({ ...ask, from: "conn-9" });
+          await tick();
+
+          const replies = sockets[0].sent.filter(
+            (frame) => frame.kind === "control" && frame.to === "conn-9",
+          );
+          assertEqual(replies.length, 1, "answered the asker only");
+          const body = await open(ROOM_KEY, replies[0]);
+          assertEqual(body.type, "control-op", "as a control op");
+          assertEqual(body.op.kind, "roster-epoch", "the signed epoch");
+          assertEqual(body.op.epoch, 2, "our head");
+          assertEqual(body.op.signer, DEVICE_A, "signed by the owner");
+          assert(body.op.sig.length > 0, "and the signature travels with it");
+        });
+      },
+    },
+    {
+      name: "a peer envelope clears a room that had given up waiting",
+      async run() {
+        await withDb(async (db) => {
+          await seedRoom(db, { relayUrl: RELAY });
+          const { engine, sockets } = makeEngine(db, { catchupTimeout: 20 });
+          await engine.start();
+          sockets[0].open();
+          await tick();
+
+          sockets[0].deliver({ type: "presence", members: ["conn-9"] });
+          await tick(50);
+          assertEqual(engine.currentStatus, "waiting-peer", "gave up");
+
+          const op = makeOp({ opId: "op-late", deviceId: DEVICE_B, authorSeq: 2 });
+          const envelope = await seal(ROOM_KEY, ROOM_A, 1, "op", op, { to: "conn-1" });
+          sockets[0].deliver({ ...envelope, from: "conn-9" });
+          await tick();
+          assertEqual(engine.currentStatus, "synced", "and recovers on the next frame");
         });
       },
     },

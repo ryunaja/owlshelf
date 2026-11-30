@@ -50,6 +50,8 @@ export interface SyncSnapshot {
   /** Every room in the DB, for the picker. */
   rooms: readonly string[];
   deviceId: string | null;
+  /** How the id was resolved (db.ts `deviceIdDiagnostics`), newest first. */
+  identityTrace: readonly { at: number; outcome: string; detail: string }[];
   relayUrl: string;
   /** Durable op count for the room. */
   ops: number;
@@ -83,6 +85,7 @@ const INITIAL: SyncSnapshot = {
   roomId: null,
   rooms: [],
   deviceId: null,
+  identityTrace: [],
   relayUrl: DEFAULT_RELAY_URL,
   ops: 0,
   outbox: { pending: 0, acked: 0, dead: 0 },
@@ -317,6 +320,7 @@ export class SyncStore {
         lastClose: state.lastClose,
         log: state.log,
         deviceId: state.deviceId,
+        identityTrace: state.identityTrace,
       });
       const hint = state.lastClose ? closeHint(state.lastClose.code) : null;
       if (hint) this.set({ error: hint });

@@ -118,8 +118,11 @@ export async function createRoom(
     cursorIn: {},
     nextAuthorSeq: 1,
     clock: { ts: 0, counter: 0 },
-    migration: "promoted",
     createdAt: now,
+    // Only a room this store CREATED records this;  never does, which
+    // is what lets the UI tell "I made this and my identity is gone" from "I
+    // joined this and the owner has not admitted me yet" (§4.7).
+    createdBy: deviceId,
     ownerPub: keys.pub,
     rosterAnchor: anchor,
     rosterEpoch: 1,
@@ -281,7 +284,6 @@ export async function joinRoom(
     // A fresh authorSeq space — this device's own, never the owner's.
     nextAuthorSeq: 1,
     clock: { ts: 0, counter: 0 },
-    migration: "promoted",
     createdAt: now,
     ownerPub: fragment.ownerPub,
     rosterAnchor: fragment.anchor,

@@ -272,13 +272,29 @@ export function SyncPanel() {
       {/* ── State ──────────────────────────────────────────────────────── */}
       <div style={{ borderTop: "1px solid #1f2937", paddingTop: 8, marginBottom: 10 }}>
         <Row name="device">{snap.deviceId ?? "—"}</Row>
+        {/*
+          Why the id was (re)minted is the difference between "this shelf is
+          mine" and "this shelf belongs to someone else" — the panel shows the
+          resolution, not just the result.
+        */}
+        <Row name="identity">
+          {snap.identityTrace.length === 0
+            ? "—"
+            : snap.identityTrace
+                .map((step) => (step.detail === "" ? step.outcome : `${step.outcome}: ${step.detail}`))
+                .join(" · ")}
+        </Row>
         <Row name="conn">{snap.connId ?? "—"}</Row>
         <Row name="last close">
           {snap.lastClose
             ? `${snap.lastClose.code}${snap.lastClose.reason ? ` ${snap.lastClose.reason}` : ""}`
             : "—"}
         </Row>
-        <Row name="members">{snap.members.length === 0 ? "—" : snap.members.join(", ")}</Row>
+        {/* Connection hashes, not devices: presence names connIds, and a device
+            is only identifiable once it has sent a sealed body. Calling this
+            row "members" made a phantom socket from this same device look like
+            a second device in the room. */}
+        <Row name="peer conns">{snap.members.length === 0 ? "—" : snap.members.join(", ")}</Row>
         <Row name="ops">{snap.ops}</Row>
         <Row name="outbox">
           pending {snap.outbox.pending} · acked {snap.outbox.acked} · dead {snap.outbox.dead}

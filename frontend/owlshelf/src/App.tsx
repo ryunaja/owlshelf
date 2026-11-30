@@ -1,12 +1,13 @@
 import './index.css'
 import './App.css'
-import { useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { ProfileSelectPage } from './pages/ProfileSelectPage'
 import { LocationSelectPage } from './pages/LocationSelectPage'
 import { InventoryPage } from './pages/InventoryPage'
 import { GlobalSearchPage } from './pages/GlobalSearchPage'
 import { subscribeDbBlocked, isDbBlocked } from '@/lib/db'
 import { getWorkerClient } from '@/lib/worker/client'
+import { useShelfGone } from '@/lib/hooks'
 import { syncRuntime } from '@/lib/syncRuntime'
 import { SyncPanel } from './dev/SyncPanel'
 import { RoomGate } from './components/rooms/RoomGate'
@@ -51,6 +52,22 @@ function App() {
   const [activeProfile, setActiveProfile] = useState<Profile | null>(null)
   const [activeLocation, setActiveLocation] = useState<Location | null>(null)
   const [searchOrigin, setSearchOrigin] = useState<'location-select' | 'inventory'>('location-select')
+
+  // §15.17: a leave is a purge, and the profile row it deletes IS the room. The
+  // screen used to outlive that purge — the tab kept rendering the dead shelf,
+  // and every edit in it died with "unknown room" instead of the user being
+  // returned to the picker. Watching the row (not the filtered list) also
+  // catches a purge performed by another tab.
+  const handleLeftShelf = useCallback(() => {
+    setActiveLocation(null)
+    setActiveProfile(null)
+    setScreen('profile-select')
+  }, [])
+
+  // The explicit path calls this straight after the leave commits, so the exit
+  // does not wait a live-query tick; the subscription is the safety net for a
+  // purge this tab did not initiate.
+  useShelfGone(activeProfile?.id ?? null, handleLeftShelf)
 
   // Plan §7.1: app open → resume the outbox and catch up every room. The
   // runtime owns one engine per room and the visibility/online/pageshow
@@ -110,6 +127,7 @@ function App() {
         onSelectLocation={handleLocationSelect}
         onBack={() => setScreen('profile-select')}
         onOpenSearch={() => handleOpenSearch('location-select')}
+        onLeftShelf={handleLeftShelf}
       />
     )
   } else if (screen === 'global-search' && activeProfile) {

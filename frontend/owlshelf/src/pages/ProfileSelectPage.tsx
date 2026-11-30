@@ -1,12 +1,14 @@
 import { useState } from "react";
-import { Plus, LogIn, Users } from "lucide-react";
+import { Plus, LogIn, HardDriveDownload, Users } from "lucide-react";
 import { useProfiles, useRooms } from "@/lib/hooks";
 import type { Profile } from "@/types/item";
 import { cn } from "@/lib/utils";
 import logoImg from "@/assets/logo.png";
 import { TypewriterBrand } from "@/components/layout/TypewriterBrand";
 import { AddProfileDialog } from "@/components/layout/AddProfileDialog";
+import { LegacyDataNotice } from "@/components/layout/LegacyDataNotice";
 import { JoinRoomDialog } from "@/components/rooms/JoinRoomDialog";
+import { ImportBackupDialog } from "@/components/rooms/ImportBackupDialog";
 import { RoomSyncPill } from "@/components/rooms/SyncStatusPill";
 
 interface ProfileSelectPageProps {
@@ -20,6 +22,7 @@ export function ProfileSelectPage({ onSelect }: ProfileSelectPageProps) {
   const { rooms } = useRooms();
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [joinDialogOpen, setJoinDialogOpen] = useState(false);
+  const [importDialogOpen, setImportDialogOpen] = useState(false);
 
   const shared = new Map(
     rooms
@@ -93,6 +96,16 @@ export function ProfileSelectPage({ onSelect }: ProfileSelectPageProps) {
                 <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
                   <LogIn size={15} strokeWidth={2} />
                   Join a shared shelf
+                </span>
+              </button>
+              <button
+                id="btn-import-backup-empty"
+                className="btn-ghost"
+                onClick={() => setImportDialogOpen(true)}
+              >
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <HardDriveDownload size={15} strokeWidth={2} />
+                  Load a backup
                 </span>
               </button>
             </div>
@@ -194,6 +207,35 @@ export function ProfileSelectPage({ onSelect }: ProfileSelectPageProps) {
               </div>
             </button>
           )}
+
+          {/* The third way a room appears: from a backup file and no peer at
+              all (§8.3's QR-less path). Kept beside Create/Join because it is
+              the same first-run decision — is this shelf mine, shared with me,
+              or carried here in a file? */}
+          {!loading && !error && profiles.length > 0 && (
+            <button
+              id="btn-import-backup"
+              className="profile-card"
+              style={{
+                borderStyle: "dashed",
+                borderColor: "var(--border-dashed)",
+                background: "transparent",
+                boxShadow: "none",
+              }}
+              onClick={() => setImportDialogOpen(true)}
+            >
+              <span
+                className="profile-card-emoji"
+                style={{ fontSize: 24, color: "var(--text-muted)", lineHeight: 1 }}
+              >
+                <HardDriveDownload size={22} strokeWidth={1.5} />
+              </span>
+              <div>
+                <p className="profile-card-name">Load a backup</p>
+                <p className="profile-card-type">Open a .owlshelf.zip file on this device</p>
+              </div>
+            </button>
+          )}
         </div>
 
         {error && (
@@ -214,8 +256,8 @@ export function ProfileSelectPage({ onSelect }: ProfileSelectPageProps) {
               Couldn't open your shelf
             </p>
             <p style={{ fontSize: 13, color: "var(--text-muted)", marginBottom: 8 }}>
-              Your data is still on this device. Retrying resumes the migration
-              where it stopped — nothing is deleted.
+              Your data is still on this device. Retrying opens it again —
+              nothing is deleted.
             </p>
             <p
               style={{
@@ -254,6 +296,17 @@ export function ProfileSelectPage({ onSelect }: ProfileSelectPageProps) {
         open={joinDialogOpen}
         onClose={() => setJoinDialogOpen(false)}
       />
+
+      <ImportBackupDialog
+        open={importDialogOpen}
+        onClose={() => setImportDialogOpen(false)}
+      />
+
+      {/* The legacy database is DISCLOSED, never migrated (2026-11-24). One
+          dialog, once, with a JSON dump behind it; suppressed while a create,
+          join or load form owns the screen, because a first run must have one
+          prompt. */}
+      <LegacyDataNotice suppressed={addDialogOpen || joinDialogOpen || importDialogOpen} />
     </div>
   );
 }

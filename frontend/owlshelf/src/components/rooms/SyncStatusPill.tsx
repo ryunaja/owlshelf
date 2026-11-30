@@ -45,7 +45,10 @@ export function SyncStatusPill({ health, onRetry, retrying = false, compact = fa
   const Icon = ICONS[health.tone];
   const code = health.trouble ? health.trouble.code : null;
   const label = compact && code !== null ? String(code) : health.label;
-  const actionable = onRetry !== undefined && health.trouble?.retryable === true;
+  //  covers the one state with no code to quote: the retry ladder
+  // gave up, so "Try again" is the only action and the only thing that helps.
+  const actionable =
+    onRetry !== undefined && (health.canRetry === true || health.trouble?.retryable === true);
 
   return (
     <span

@@ -31,7 +31,7 @@ import { CommandError } from "../../src/lib/cmd.ts";
 import { roomHash } from "../../src/lib/envelope.ts";
 import { assert, assertDeepEqual, assertEqual } from "../lib/assert.mjs";
 import { withDb } from "../lib/db.mjs";
-import { DEVICE_A, ROOM_A, ROOM_KEY, seedRoom } from "../lib/fixtures.mjs";
+import { DEVICE_A, DEVICE_B, ROOM_A, ROOM_KEY, seedRoom } from "../lib/fixtures.mjs";
 
 /** A port that records what the host posts and lets a test push messages in. */
 function fakePort() {
@@ -427,6 +427,101 @@ export default {
       },
     },
     {
+      // Reported from a real browser: create a profile, refresh, and the share
+      // dialog says "This shelf was shared with you by its owner" over the
+      // user's OWN shelf, with a "Leave this shelf…" button that deletes the
+      // local copy. The cause is one `catch`: an unreadable device id became
+      // `deviceId: null`, `isOwner: false`, and the member branch rendered.
+      // A failed read is UNKNOWN, not "somebody else owns this".
+      name: "an unreadable device id is reported as unknown, never as a foreign shelf",
+      async run() {
+        await withDb(async (db) => {
+          await seedRoom(db, { relayUrl: "ws://relay.test/ws" });
+
+          const healthy = createWorkerHost({ db, getDeviceId: async () => DEVICE_A });
+          const known = await healthy.handle({ id: 1, kind: "room-info", roomId: ROOM_A });
+          assertEqual(known.ok, true, "room-info answered");
+          assertEqual(known.value.deviceId, DEVICE_A, "the id is read");
+          assertEqual(known.value.identityUnknown, false, "and it is not flagged unknown");
+          assertEqual(known.value.isOwner, true, "DEVICE_A owns the seeded room");
+          healthy.stop();
+
+          const broken = createWorkerHost({
+            db,
+            getDeviceId: async () => {
+              throw new Error("storage blocked");
+            },
+          });
+          const info = await broken.handle({ id: 2, kind: "room-info", roomId: ROOM_A });
+          assertEqual(info.ok, true, "the dialog still gets an answer");
+          assertEqual(info.value.deviceId, null, "no id");
+          assertEqual(info.value.identityUnknown, true, "AND the unknown flag, which is the fix");
+          // Both of these are the destructive branch's triggers, so both must
+          // stay false-by-absence rather than false-by-claim.
+          assertEqual(info.value.isOwner, false, "ownership is unknown, so not owner");
+          assertEqual(info.value.shared, false, "and NOT 'shared with me by someone else'");
+
+          // The failure is diagnosable from the dev panel instead of silent.
+          const state = await broken.handle({ id: 3, kind: "dev-state", roomId: ROOM_A });
+          assertEqual(state.ok, true, "dev-state answered");
+          assertEqual(
+            state.value.log.some((entry) => entry.kind === "identity-failed"),
+            true,
+            "the read failure is logged",
+          );
+          broken.stop();
+        });
+      },
+    },
+    {
+      // §4.7 of the succession design: a shelf this store created, whose
+      // creating identity is gone, is unmanageable for ever — no admit, no
+      // revoke, no rotation, no rehome, and the ghost owner cannot be removed
+      // because only that missing key could sign the epoch that removes it. The
+      // dialog must say that instead of "shared with you by its owner".
+      //
+      // The negative case is the one that makes it safe to ship: a device that
+      // JOINED a shelf is also off the roster until the owner admits it, and
+      // must not be told its shelf is broken. `createdBy` is what separates
+      // them — recorded at create, never at join.
+      name: "a room whose creating identity is gone reports `orphaned`, a joined one does not",
+      async run() {
+        await withDb(async (db) => {
+          await seedRoom(db, {
+            createdBy: DEVICE_B,
+            ownerPub: "PUB_OWNER",
+            roster: [{ deviceId: DEVICE_B, role: "owner", addedAt: 0 }],
+          });
+          const host = createWorkerHost({ db, getDeviceId: async () => DEVICE_A });
+
+          const ghost = await host.handle({ id: 1, kind: "room-info", roomId: ROOM_A });
+          assertEqual(ghost.ok, true, "room-info answered");
+          assertEqual(ghost.value.deviceId, DEVICE_A, "this device has a working id");
+          assertEqual(ghost.value.orphaned, true, "the owner it records is not this device");
+
+          // Holding the owner key would make it manageable, so it is not orphaned
+          // — the key decides, not the id arithmetic.
+          await db.meta.put({ key: "deviceKeys", pub: "PUB_OWNER", priv: "unused" });
+          const withKey = await host.handle({ id: 2, kind: "room-info", roomId: ROOM_A });
+          assertEqual(withKey.value.orphaned, false, "the owner key is here, so it can be managed");
+          await db.meta.delete("deviceKeys");
+          host.stop();
+
+          // A joined room: no `createdBy`, this device not yet on the roster.
+          await withDb(async (joined) => {
+            await seedRoom(joined, {
+              ownerPub: "PUB_OWNER",
+              roster: [{ deviceId: DEVICE_B, role: "owner", addedAt: 0 }],
+            });
+            const joiner = createWorkerHost({ db: joined, getDeviceId: async () => DEVICE_A });
+            const info = await joiner.handle({ id: 3, kind: "room-info", roomId: ROOM_A });
+            assertEqual(info.value.orphaned, false, "waiting to be admitted is not orphaned");
+            joiner.stop();
+          });
+        });
+      },
+    },
+    {
       // The silent-failure report, pinned at the worker boundary: a closed
       // socket must be READABLE from a tab (code + status), and the retry must
       // actually dial rather than return a happy no-op.
@@ -457,12 +552,21 @@ export default {
 
           const info = await host.handle({ id: 2, kind: "room-info", roomId: ROOM_A });
           assertEqual(info.ok, true, "room-info answered");
-          assertEqual(info.value.status, "offline", "the tab can see it is offline");
+          // `reconnecting` is the state between attempts; `offline` is terminal.
+          // A drop with a live ladder is the former.
+          assertEqual(info.value.status, "reconnecting", "the tab can see it is retrying");
           assertEqual(info.value.lastClose.code, 1006, "WITH the close code");
 
           const retried = await host.handle({ id: 3, kind: "sync-retry", roomId: ROOM_A });
           assertEqual(retried.ok, true, "retry accepted");
-          await new Promise((resolve) => setTimeout(resolve, 50));
+          // Poll to a deadline instead of sleeping a fixed 50 ms: the dial is a
+          // promise chain, and a loaded machine can take longer than the sleep.
+          // A fixed sleep here failed once in a full run and passed three times
+          // alone — a flake, and a flake in a gate suite is worse than a slower
+          // assertion.
+          for (let i = 0; i < 100 && sockets.length < 2; i += 1) {
+            await new Promise((resolve) => setTimeout(resolve, 10));
+          }
           assertEqual(sockets.length, 2, "it dialled again instead of waiting out the backoff");
 
           // No engine means nothing to retry, and saying "ok" would tell the

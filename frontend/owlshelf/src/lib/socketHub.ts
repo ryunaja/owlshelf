@@ -153,6 +153,19 @@ class RoomAdapter implements SocketLike {
     this.closed = true;
     this.onclose?.({ code, reason });
   }
+
+  /**
+   * A NEWER adapter for the same room took this one's place.
+   *
+   * Close it with NORMAL rather than silence: a live engine behind it would
+   * otherwise sit "connected" forever receiving nothing, and 1000 is the one
+   * code that makes an engine stop instead of retrying into the same slot.
+   */
+  supersede(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.onclose?.({ code: 1000, reason: "superseded" });
+  }
 }
 
 interface Wire {
@@ -290,9 +303,34 @@ export function createSocketHub(options: SocketHubOptions = {}): SocketHub {
       const hash = str(frame.hash);
       const room = [...wire.rooms].find((candidate) => candidate.roomHash === hash);
       if (!room) return;
+
+      // "already-joined" is not a refusal, it is the answer we wanted: this
+      // connection is ALREADY a member of that room. Treating it as an error
+      // closed a healthy room, the engine reconnected, the fresh adapter sent
+      // a join again, the relay answered "already-joined" again — and because
+      // every new adapter fires `onopen`, the engine's retry counter reset each
+      // time, so the cap could never stop the loop. That is the 300ms
+      // join-refused storm in the relay's log.
+      if (str(frame.reason) === "already-joined") {
+        room.joined = true;
+        flush(room);
+        return;
+      }
+
       wire.rooms.delete(room);
       homes.delete(room);
       const code = typeof frame.code === "number" ? frame.code : 4404;
+      // Release the membership the relay may still hold for this hash, so a
+      // retry is not guaranteed to be refused by the same "already-joined"
+      // (a room-cap or generation refusal never joined, and `leave` is a no-op
+      // for a room this connection is not in).
+      if (hash !== null) {
+        try {
+          wire.socket.send(JSON.stringify({ v: 1, type: "leave", hash }));
+        } catch {
+          /* the wire died between the frame and the leave */
+        }
+      }
       room.refuse(code, str(frame.reason) ?? "join-refused");
       return;
     }
@@ -320,6 +358,20 @@ export function createSocketHub(options: SocketHubOptions = {}): SocketHub {
     attach(adapter) {
       const existing = wireFor(adapter.url);
       if (existing) {
+        // One room, ONE adapter per wire. A second hello for the same hash is a
+        // reconnection whose old adapter was never detached (or a duplicate
+        // engine); leaving both in the set makes `dispatch`'s `find` hand every
+        // frame to the dead listener, which is exactly "connected but never
+        // syncing". The newest adapter wins, and the stale one is closed with a
+        // normal code so nothing retries it in a loop.
+        if (adapter.roomHash !== null) {
+          for (const room of [...existing.rooms]) {
+            if (room === adapter || room.roomHash !== adapter.roomHash) continue;
+            existing.rooms.delete(room);
+            homes.delete(room);
+            room.supersede();
+          }
+        }
         existing.rooms.add(adapter);
         homes.set(adapter, existing);
         // Open: ask now. Still dialling: `onopen` sends the joins after the

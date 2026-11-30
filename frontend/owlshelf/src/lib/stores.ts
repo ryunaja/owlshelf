@@ -5,11 +5,11 @@
  * the stores table. This file has been wrong in every audit round as a
  * markdown table — as code, the harness can execute it and the app runs it.
  *
- * v1 stores (profiles, locations, items) were created raw (lib/database.ts
- * before the Dexie adoption) and are declared here UNCHANGED so Dexie can
- * open an existing v1 install. v2 ADDS the sync stores; no data moves in
- * the upgrade transaction — the resumable migration task in migrate.ts does
- * that, staged through migrateStaging and promoted in one transaction.
+ * v1 stores (profiles, locations, items) are declared UNCHANGED so Dexie can
+ * open a database created by this branch's first Dexie build. v2 ADDS the sync
+ * stores. Nothing moves rows in the upgrade transaction, and there is no
+ * data-migration task: the legacy `inventoryDB` is disclosed, not migrated
+ * (2026-11-24), and `owlshelf-db` v1 was never deployed.
  */
 
 // ─── Sync stores ───────────────────────────────────────────────────────────
@@ -31,15 +31,9 @@ export const PENDING_STORE = "[roomId+deviceId+authorSeq]";
  *  cross-room, fork. The cursor advances over quarantined slots too. */
 export const QUARANTINE_STORE = "[roomId+deviceId+authorSeq]";
 
-/** Spec-gaps G2 (plan §6.1): compaction's missing store — the same defect
- *  class as N1's migrateStaging. Exactly ONE current snapshot per room
- *  (`put` replaces); the compaction path (step 7) is its consumer. */
+/** Spec-gaps G2 (plan §6.1): compaction's store. Exactly ONE current snapshot
+ *  per room (`put` replaces); the compaction path (step 7b) is its consumer. */
 export const SNAPSHOTS_STORE = "roomId";
-
-/** Same-DB staging for the migration: a cross-database transaction is
- *  impossible in IndexedDB, so a one-transaction promote REQUIRES staging
- *  inside this db (audit-2 N1). */
-export const MIGRATE_STAGING_STORE = "id, table";
 
 /** Room-scoped content addressing: two rooms never share a blob row.
  *  Dexie source-verified (_parseStoresSpec): the FIRST store spec is the
@@ -58,14 +52,12 @@ export interface FileRow {
   createdAt: number;
 }
 
-/** deviceId, clock, per-room metadata, idmap, migrate progress — the
- *  single-writer control state. */
+/** deviceId, per-room metadata — the single-writer control state. */
 export const META_STORE = "key";
 
 /** Row tables gain two reducer-owned sync columns (winner, deletedAt).
- *  items also carries profileId (backfilled by the migration; written at
- *  mint from step 3 on). These Dexie declarations only add indexes — the
- *  columns themselves are plain row fields. */
+ *  items also carries profileId, written at mint. These Dexie declarations
+ *  only add indexes — the columns themselves are plain row fields. */
 export const V2_STORES = {
   profiles: "id",
   locations: "id, profileId",
@@ -75,7 +67,6 @@ export const V2_STORES = {
   pending: PENDING_STORE,
   quarantine: QUARANTINE_STORE,
   snapshots: SNAPSHOTS_STORE,
-  migrateStaging: MIGRATE_STAGING_STORE,
   files: FILES_STORE,
   meta: META_STORE,
 } as const;
@@ -153,21 +144,11 @@ export interface FileRow {
   contentType: string;
 }
 
-/** meta rows are heterogeneous (deviceId, idmap, rooms, migrate progress):
- *  `key` is the only invariant. */
+/** meta rows are heterogeneous (deviceId, rooms, prefs): `key` is the only
+ *  invariant. */
 export interface MetaRow {
   key: string;
   [k: string]: unknown;
-}
-
-/** A staged row in migrateStaging — content is the remapped row, `legacyId`
- *  is its v1 id (the promote delete set is built from these). */
-export interface StagedRow {
-  id: string;
-  table: RowTable;
-  legacyId: string;
-  roomId: string;
-  content: Record<string, unknown>;
 }
 
 /** One current snapshot per room (plan §15.2): a serialized blob row the
@@ -203,7 +184,7 @@ export interface Room {
   relayUrl: string | null;
   keyGen: number;
   /** Fresh 256-bit room key, base64url — the room is COMPLETE and pairable
-   *  from migration onward (audit-2 N3). Never leaves the device except in
+   *  from creation onward (audit-2 N3). Never leaves the device except in
    *  person (QR / export, step 6+). */
   roomKey: string;
   roster: RosterMember[];
@@ -254,8 +235,38 @@ export interface Room {
    *  makes repointing a relay a TRUST PROMPT: the owner can aim every member
    *  at a host it controls, so the URL moves only when the user says so. */
   pendingRelayUrl?: string;
-  migration: "running" | "promoted";
   createdAt: number;
+  /**
+   * The device id that CREATED this room here — set by `createRoom`, and never
+   * by `joinRoom` (a joiner has no such claim).
+   *
+   * It exists for one state: a store whose identity was cleared while the page
+   * kept running. The room is then owned by an id nobody holds, this device's
+   * new id is not on the roster, and the owner key is gone — permanently
+   * unmanageable (`owlshelf-ownership-succession.md` §4.7). Without this field
+   * that state is indistinguishable from "I just joined and the owner has not
+   * admitted me yet", so the app would either lie ("shared with you by its
+   * owner") or cry wolf at every join. Absent on rooms created before it, and on
+   * every joined room, which is the honest default: unknown, so say nothing.
+   */
+  createdBy?: string;
+  /** Set when this room was loaded from a backup (`backupImport.ts`).
+   *
+   *  Provenance, never authority: the ids and the owner key here belong to the
+   *  room the data CAME FROM, which the restored copy does not claim and cannot
+   *  reach. It exists so the UI can say "this came from Dana's shelf" — and so
+   *  a future restore can tell a re-rooted room from a joined one. */
+  importedFrom?: RoomImport;
+}
+
+export interface RoomImport {
+  kind: "backup";
+  sourceRoomId: string;
+  sourceKeyGen: number;
+  archiveCreatedAt: number;
+  importedAt: number;
+  ownerPub: string | null;
+  ownerDeviceId: string | null;
 }
 
 // ─── Meta keys ─────────────────────────────────────────────────────────────
@@ -266,40 +277,5 @@ export const META_KEYS = {
    *  (control-op signatures, §6.7). Exportable by necessity: WebCrypto keys
    *  are not persistable, and a `SharedWorker` dies with the last tab. */
   deviceKeys: "deviceKeys",
-  /** §15.6/§15.8: ONE meta row per mapping, `idmap:<oldId>` → newId — a
-   *  single large-object rewrite per chunk is a hot spot; the prefix scan
-   *  of the PK is an index walk. */
-  idmap: "idmap:",
-  migrate: "migrate",
   roomPrefix: "room:",
-  /** §6.1 rule 10: legacy ids of UNMODIFIED demo rows, mapped to the table
-   *  they live in. The idmap records the removal as `SEED_REMOVED`, but a
-   *  sentinel cannot say which store to delete from, and promote must delete
-   *  precisely rather than guess across three tables. */
-  seedRemoved: "seedRemoved",
 } as const;
-
-/** The meta.migrate record (plan §15.6 — shape is normative): state machine
- *  idle → scanning → staging → promoting → promoted | failed. This step-2
- *  task folds scanning into the v2 upgrade transaction (legacy rows are
- *  counted there exactly, atomically) and promoting into one transaction,
- *  so the durable phases are `staging` and `promoted`. */
-export interface MigrationProgress {
-  phase: "staging" | "promoted" | "failed";
-  startedAt: number;
-  /** Last staged newId per table — the resume point after a crash (the real
-   *  resume authority is the idmap rows; this is the observable cursor). */
-  perTableCursors: Partial<Record<RowTable | "media", string>>;
-  chunkSize: number;
-  stagedCounts: Partial<Record<RowTable, number>>;
-  lastCheckpointAt: number;
-  /** Rows unreachable from any profile (plan §15.16 orphan handling): left
-   *  untouched in the live stores, never silently destroyed. */
-  orphans: number;
-  error?: string;
-}
-
-/** Each staged row + its idmap mapping commit together (crash loses at most
- *  the row in flight). §15.6's default of 500 is a bulk-perf knob this
- *  scale doesn't need yet — the recorded value is honest, not decorative. */
-export const MIGRATION_CHUNK_SIZE = 1;

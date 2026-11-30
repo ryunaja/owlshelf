@@ -2,7 +2,7 @@
 
 **Status:** 2026-11-24. Steps 1–4 complete; step 5 relay code written, Gate G not passed.
 **Ledger status:** all seven gaps **CLOSED** in the same 2026-11-24 pass — see "What
-landed" below. `pytest` runs **zero xfails** (263 passed). Gate G itself is still
+landed" below. `pytest` runs **zero xfails** (285 passed, 2026-11-24 re-run). Gate G itself is still
 unproven: closing a gap means the defect cannot recur, not that the capacity model
 has been measured.
 **Scope:** `backend/` vs `owlshelf-sync-plan.md` §9–§11, §13, §15.4, §15.18. Companion to
@@ -18,7 +18,7 @@ does not exist.
 | --- | --- | --- | --- | --- | --- | --- |
 | G1 | **P0** | Global + per-IP caps are TOCTOU — checked before the 8 s handshake `await`, never rechecked | §9 steps 2–3, §10.1 | C, G | `tests/test_admission.py::TestConcurrentHandshakeCaps` | **closed** + `TestReservationLedger` |
 | G2 | **P0** | Default config + mandated Cloudflare tunnel put every user in one 3-socket IP bucket | §9 step 3, §10.3, §15.18/O3 | G | `tests/test_forwarded_ip.py::test_distinct_tunnel_users_get_distinct_ip_buckets_by_default` | **closed** — normal test |
-| G3 | P1 | §10.1 always-on abuse controls absent: per-room aggregate budget, global egress governor, per-IP churn throttle, message shedding | §10.1 | G | `tests/test_load_controls.py` | **closed** — 17 checks, knobs + semantics |
+| G3 | P1 | §10.1 always-on abuse controls absent: per-room aggregate budget, global egress governor, per-IP churn throttle, message shedding | §10.1 | G | `tests/test_load_controls.py` | **closed** — 21 checks, knobs + semantics |
 | G4 | P1 | O1–O4 ops absent: no `relay.toml`, no metrics, no JSON/rotated logs, no `compose.yaml`, errors swallowed silently | §15.18 | G | `tests/test_ops.py`, `tests/test_logging.py` | **closed** |
 | G5 | P1 | `moved` redirect absent | §15.4, §12.5 | step 7 | `tests/test_ops.py::TestMoved` | **closed** |
 | G6 | P2 | Byte-budget unit contradiction: §9 says 2 MB/**s**, §10.1 says 2 MB/**min**; code follows §9, undocumented | §9, §10.1 | doc | `owlshelf-code-vs-plan.md` §7.6 | **closed** — §10.1 amended in place |

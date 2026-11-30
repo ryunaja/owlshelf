@@ -23,6 +23,7 @@ import {
   mintRotateKey,
   readControlOp,
 } from "../../src/lib/control.ts";
+import { OwlshelfDB, deviceIdDiagnostics, getDeviceIdIn } from "../../src/lib/db.ts";
 import { getDeviceKeys, sign, verify } from "../../src/lib/keys.ts";
 import { JOIN_REJECT_COPY, mintJoinFragment, parseJoinFragment } from "../../src/lib/pairing.ts";
 import { applyEpoch, assertConsistent, mintEpoch, verifyEpoch } from "../../src/lib/roster.ts";
@@ -890,6 +891,125 @@ export default {
           const room = await ownerRoom(db);
           await assertRejects(() => leaveRoom(room.roomId, deps(db, DEVICE_A)), "the owner cannot leave");
           assert((await readRoom(db, room.roomId)) !== undefined, "and nothing was purged");
+        });
+      },
+    },
+    // ── one device, one id ────────────────────────────────────────────────
+    //
+    // Reported from a browser: "create new profile → refresh → the share dialog
+    // says this shelf was shared with you by its owner", over the user's OWN
+    // shelf, with a Leave button that deletes the local copy. Storage was not
+    // blocked — the roster rendered, so IndexedDB worked. What was wrong is
+    // that this device had TWO ids: the TAB asked for one while
+    // `createRoom`/`room-info` asked from the WORKER, two Dexie handles over
+    // one database. Both found no row, both minted, one put won — and the loser
+    // returned its own id anyway. The room and its epoch-1 anchor were stamped
+    // with the worker's id while `meta.deviceId` held the tab's, so after the
+    // next reload the owner's own shelf no longer matched its own roster.
+    //
+    // Two handles, started together, is that race without a browser.
+    {
+      name: "a device keeps ONE id across contexts, and the roster records it",
+      async run() {
+        const first = await freshDb();
+        const second = new OwlshelfDB(first.name);
+        await second.open();
+        try {
+          const [a, b] = await Promise.all([getDeviceIdIn(first), getDeviceIdIn(second)]);
+          assertEqual(a, b, "two contexts minting at once agree on one id");
+          const stored = await first.meta.get("deviceId");
+          assertEqual(stored.value, a, "and it is the id that is actually stored");
+          // The proof that the race really happened and really was adopted: the
+          // loser must report ADOPTED, not its own mint. If this ever fails,
+          // the race stopped happening and the check above proves nothing.
+          const trace = deviceIdDiagnostics();
+          assert(
+            trace.some((step) => step.outcome === "adopted"),
+            "the losing context adopted the stored id instead of keeping its own",
+          );
+
+          // The consequence, which is what the user saw: a room created by the
+          // second context must name that same id as its owner.
+          const room = await createRoom(
+            { relayUrl: RELAY, name: "test", type: "personal", avatarEmoji: "📚" },
+            { ...deps(second, "unused"), getDeviceId: () => getDeviceIdIn(second) },
+          );
+          assertEqual(room.room.roster.length, 1, "a fresh room has one member");
+          assertEqual(
+            room.room.roster[0].deviceId,
+            a,
+            "the roster owner is the id the whole database agrees on",
+          );
+        } finally {
+          // Close the second handle BEFORE deleting: two open connections make
+          // Dexie log a delete-pending warning that looks like a failure.
+          second.close();
+          await disposeDb(first);
+        }
+      },
+    },
+    {
+      // The reporter's own repro: "user clears out user data and then creates a
+      // new profile WITHOUT refreshing the page, so after refreshing it produces
+      // this behaviour — and only with that one profile."
+      //
+      // That is the ghost-identity case. The page keeps running after the store
+      // is emptied, so a cached id (and a cached keypair) describes rows that no
+      // longer exist. The room created in that window is owned by a device that
+      // cannot be found again; the reload mints a new id, and that one profile
+      // reads as somebody else's for ever. Deleting the two identity rows is
+      // what the wipe leaves the running page facing.
+      name: "an identity wiped under an open page is re-minted, not remembered",
+      async run() {
+        await withDb(async (db) => {
+          const before = await getDeviceIdIn(db);
+          const keysBefore = await getDeviceKeys(db);
+          assertEqual(
+            (await db.meta.get("deviceId")).value,
+            before,
+            "the id starts out stored",
+          );
+
+          // Site data cleared; the page and its module state survive.
+          await db.meta.delete("deviceId");
+          await db.meta.delete("deviceKeys");
+
+          const after = await getDeviceIdIn(db);
+          assert(after !== before, "a wiped id is not resurrected from memory");
+          const row = await db.meta.get("deviceId");
+          assertEqual(row.value, after, "and the replacement is actually persisted");
+          const keysAfter = await getDeviceKeys(db);
+          assert(keysAfter.pub !== keysBefore.pub, "a wiped keypair is not resurrected either");
+          assertEqual(
+            (await db.meta.get("deviceKeys")).pub,
+            keysAfter.pub,
+            "and the replacement keypair is persisted, so the anchor it signs verifies",
+          );
+
+          // The profile created after the wipe must be owned by the id that the
+          // NEXT page load will read — otherwise it is a stranger to itself.
+          const created = await createRoom(
+            { relayUrl: RELAY, name: "after the wipe", type: "personal", avatarEmoji: "📚" },
+            { ...deps(db, "unused"), getDeviceId: () => getDeviceIdIn(db) },
+          );
+          assertEqual(
+            created.room.roster[0].deviceId,
+            after,
+            "the room's owner is the id a reload will read",
+          );
+          assertEqual(
+            created.room.ownerPub,
+            keysAfter.pub,
+            "and its anchor is signed by the key a reload will find",
+          );
+          // The fact that later lets the UI tell this case from "I joined and
+          // the owner has not admitted me yet" (§4.7): only a room this store
+          // CREATED records the id that created it.
+          assertEqual(
+            created.room.createdBy,
+            after,
+            "and the room records the device that created it",
+          );
         });
       },
     },
