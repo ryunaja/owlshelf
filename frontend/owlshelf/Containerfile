@@ -32,12 +32,12 @@ RUN npm run build
 # ── Stage 2: plain HTTP static server ─────────────────────────────────────
 FROM nginx:alpine
 
-# No TLS directory, no certificates, no EXPOSE 443. nginx listens on 8080 only.
+# No TLS directory, no certificates, no EXPOSE 443. nginx listens on 8090 only.
 COPY nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=build /app/dist /usr/share/nginx/html
 
 # Non-root: nginx:alpine's default user is already nginx, and /usr/share/nginx
 # is readable by it. No writable path is needed — the PWA caches in IndexedDB.
-EXPOSE 8080
+EXPOSE 8090
 
 CMD ["nginx", "-g", "daemon off;"]

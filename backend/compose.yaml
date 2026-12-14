@@ -2,8 +2,8 @@
 #
 # cloudflared runs on the HOST, not here. Both containers share the HOST network
 # namespace (`network_mode: host`; with plain Podman, a pod made with
-# `--network host`). Host cloudflared therefore dials 127.0.0.1:8080 (frontend)
-# and 127.0.0.1:8000 (relay), and the relay sees a LOOPBACK peer — which is what
+# `--network host`). Host cloudflared therefore dials 127.0.0.1:8090 (frontend)
+# and 127.0.0.1:8092 (relay), and the relay sees a LOOPBACK peer — which is what
 # makes RELAY_TOPOLOGY=tunnel trust CF-Connecting-IP. A private pod netns with
 # published ports would make the peer a gateway address and silently reintroduce
 # G2 (every user in one IP bucket). See DEPLOYMENT.md §1.
@@ -23,9 +23,14 @@ services:
     restart: unless-stopped
     mem_limit: 512m
     cpus: 1.5
-    # Host network: cloudflared (host) reaches 127.0.0.1:8000, peer is loopback.
+    # Host network: cloudflared (host) reaches 127.0.0.1:8092, peer is loopback.
     network_mode: host
     environment:
+      # ── Process-level listener, NOT a relay knob (§15.18/O1) ─────────────
+      # main.py reads PORT directly (RELAY_HOST defaults to loopback). The
+      # cloudflared ingress, the healthcheck below and DEPLOYMENT.md §3/§7 must
+      # all agree on this number, or the tunnel 502s while the relay stays up.
+      PORT: "8092"
       # ── Topology (G2) ────────────────────────────────────────────────────
       # The operator asserts "a sanitising proxy is on loopback". Without this
       # every user shares one IP bucket and CONNS_PER_IP caps the whole relay.
@@ -51,7 +56,7 @@ services:
           "CMD",
           "python",
           "-c",
-          "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2).status == 200 else 1)",
+          "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8092/healthz', timeout=2).status == 200 else 1)",
         ]
       interval: 30s
       timeout: 5s
@@ -69,12 +74,12 @@ services:
     restart: unless-stopped
     mem_limit: 256m
     cpus: 0.5
-    # Host network: nginx listens on 127.0.0.1:8080 only, so only host-local
+    # Host network: nginx listens on 127.0.0.1:8090 only, so only host-local
     # cloudflared can reach it. No published port, no TLS listener.
     network_mode: host
     healthcheck:
       # nginx:alpine ships busybox wget, not curl or python.
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8090/"]
       interval: 30s
       timeout: 5s
       retries: 3

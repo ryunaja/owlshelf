@@ -30,4 +30,4 @@ USER relay
 # registry is process-local, so two workers split rooms permanently (§9, §9.1).
 CMD ["python", "main.py"]
 
-EXPOSE 8000
+EXPOSE 8092

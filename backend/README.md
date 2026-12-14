@@ -23,7 +23,7 @@ ALLOWED_ORIGINS="http://localhost:5173" .venv/bin/python main.py
 `ALLOWED_ORIGINS` is **required**. An empty allowlist refuses every connection
 rather than allowing every connection: a config typo must not open the relay.
 
-Probe it with `curl http://127.0.0.1:8000/healthz` → `{"ok":true,"rooms":0,"conns":0}`.
+Probe it with `curl http://127.0.0.1:8092/healthz` → `{"ok":true,"rooms":0,"conns":0}`.
 `/health` answers the same body as an alias; every other path is a 404,
 including typos, so a monitor that guesses wrong fails loudly instead of
 silently scraping something else. `/ws` is the only public route — see
@@ -42,7 +42,7 @@ docker compose up -d
 
 | Unit | Bound | Limits |
 | --- | --- | --- |
-| `relay` | `127.0.0.1:8000`, no published port | 512 MB, 1.5 CPU |
+| `relay` | `127.0.0.1:8092`, no published port | 512 MB, 1.5 CPU |
 | `cloudflared` | outbound only, shares the relay's namespace | 128 MB |
 
 ### Why the topology is not a detail

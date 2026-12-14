@@ -3,15 +3,15 @@
 # cloudflared is NOT containerised in this deployment. It runs on the host and
 # dials the two containers through the host network namespace:
 #
-#   app.example.com    → http://127.0.0.1:8080   (frontend, plain HTTP)
-#   relay.example.com  → http://127.0.0.1:8000/ws only (relay, plain HTTP+WS)
+#   app.example.com    → http://127.0.0.1:8090   (frontend, plain HTTP)
+#   relay.example.com  → http://127.0.0.1:8092/ws only (relay, plain HTTP+WS)
 #
 # This is the precise alternative to a token-based (remotely managed) tunnel.
 # It is recommended when you want the relay's /metrics and /healthz to be
 # UNREACHABLE from the internet by construction, instead of relying on a CF WAF
 # rule. The `path: /ws` rule is load-bearing: the relay's /metrics route accepts
 # a loopback peer, and host cloudflared IS loopback, so forwarding every path to
-# port 8000 would expose metrics publicly.
+# port 8092 would expose metrics publicly.
 #
 # Setup on the host:
 #   1. `cloudflared tunnel create owlshelf` → note the tunnel UUID.
@@ -26,14 +26,14 @@ tunnel: REPLACE_WITH_TUNNEL_UUID
 credentials-file: /etc/cloudflared/REPLACE_WITH_TUNNEL_UUID.json
 
 ingress:
-  # The PWA. Plain HTTP on 127.0.0.1:8080 — CF terminates TLS.
+  # The PWA. Plain HTTP on 127.0.0.1:8090 — CF terminates TLS.
   - hostname: app.example.com
-    service: http://127.0.0.1:8080
+    service: http://127.0.0.1:8090
 
   # The WebSocket relay. Enable WebSockets for this hostname in CF.
   - hostname: relay.example.com
     path: /ws
-    service: http://127.0.0.1:8000
+    service: http://127.0.0.1:8092
 
   # Anything else is dropped, including /metrics and /healthz on the relay.
   - service: http_status:404
