@@ -33,24 +33,35 @@ export interface JoinRoomDialogProps {
   open: boolean;
   /** `adopt` = re-pair after a rotation: the room already exists here. */
   mode?: "join" | "adopt";
+  /** The payload of a scanned link, so the form opens already filled. */
+  initialText?: string;
   onClose: () => void;
   onJoined?: (roomId: string) => void;
 }
 
 /** Gate only — the form below owns the state, so closing resets everything. */
-export function JoinRoomDialog({ open, mode = "join", onClose, onJoined }: JoinRoomDialogProps) {
+export function JoinRoomDialog({
+  open,
+  mode = "join",
+  initialText,
+  onClose,
+  onJoined,
+}: JoinRoomDialogProps) {
   if (!open) return null;
-  return <JoinRoomForm mode={mode} onClose={onClose} onJoined={onJoined} />;
+  return (
+    <JoinRoomForm mode={mode} initialText={initialText} onClose={onClose} onJoined={onJoined} />
+  );
 }
 
 interface JoinRoomFormProps {
   mode: "join" | "adopt";
+  initialText?: string;
   onClose: () => void;
   onJoined?: (roomId: string) => void;
 }
 
-function JoinRoomForm({ mode, onClose, onJoined }: JoinRoomFormProps) {
-  const [text, setText] = useState("");
+function JoinRoomForm({ mode, initialText, onClose, onJoined }: JoinRoomFormProps) {
+  const [text, setText] = useState(initialText ?? "");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [joined, setJoined] = useState<string | null>(null);
@@ -162,7 +173,7 @@ function JoinRoomForm({ mode, onClose, onJoined }: JoinRoomFormProps) {
                 <textarea
                   id="join-invite"
                   className={`field-input join-input${error ? " field-input--error" : ""}`}
-                  placeholder="owlshelf://join?v=1&r=…"
+                  placeholder={`${window.location.origin}/#join?v=1&r=…`}
                   value={text}
                   onChange={(event) => {
                     setText(event.target.value);

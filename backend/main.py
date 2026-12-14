@@ -99,6 +99,20 @@ def main() -> None:
         ws="websockets-sansio",
         ws_max_size=cfg.frame_cap,
         log_level="info",
+        # OFF, and the default (True) is the bug this closes. uvicorn's
+        # proxy middleware replaces `scope["client"]` with the
+        # `X-Forwarded-For` value for any peer in `forwarded_allow_ips`
+        # (127.0.0.1 unless told otherwise) BEFORE the ASGI app is called.
+        # Every peer in the mandated topology IS 127.0.0.1, so the loopback
+        # test in `client_ip` was run against the caller's own value: the
+        # boundary documented there was really uvicorn's allowlist, and
+        # `RELAY_TOPOLOGY=direct` did not ignore forwarded headers the way its
+        # own word says. With this off the socket peer is real, `client_ip`
+        # decides alone, and a loopback proxy is the only thing whose headers
+        # are trusted. Cost: the access log now names the proxy for every
+        # request; the real address is in the `admitted`/`refused` events,
+        # which is where O4 wants it anyway.
+        proxy_headers=False,
     )
 
 

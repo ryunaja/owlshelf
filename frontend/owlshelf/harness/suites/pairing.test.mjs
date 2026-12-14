@@ -34,7 +34,13 @@
  */
 
 import { createWorkerHost } from "../../src/lib/worker/host.ts";
-import { JOIN_REJECT_COPY, MINT_REJECT_COPY, parseJoinFragment } from "../../src/lib/pairing.ts";
+import {
+  JOIN_REJECT_COPY,
+  MINT_REJECT_COPY,
+  inviteFromUrl,
+  joinUrl,
+  parseJoinFragment,
+} from "../../src/lib/pairing.ts";
 import { describePairingFailure } from "../../src/lib/pairingErrors.ts";
 import { bytesToB64url, getDeviceKeys } from "../../src/lib/keys.ts";
 import { mintEpoch, verifyEpoch } from "../../src/lib/roster.ts";
@@ -864,6 +870,98 @@ export default {
             "and nothing was written",
           );
         });
+      },
+    },
+    {
+      name: "the QR carries a link a camera can open, and the key stays in the hash",
+      async run() {
+        await withDb(async (db) => {
+          const host = makeHost(db, DEVICE_A);
+          const roomId = await createShelf(host);
+          const minted = value(await host.handle({ id: 2, kind: "pairing-mint", roomId }));
+          assertEqual(minted.ok, true, "minted");
+
+          // The defect this pins: `owlshelf:` is a scheme no OS has registered,
+          // so a scanned code that carried it opened nothing at all.
+          const invite = joinUrl(minted.fragment, "https://app.example");
+          assertEqual(
+            invite.startsWith("https://app.example/#join?v=1&"),
+            true,
+            "the link targets the app's own origin",
+          );
+          // And the second defect a query-string carrier would have caused: the
+          // room key would ride to nginx, Cloudflare and every Referer.
+          assertEqual(new URL(invite).search, "", "no payload in the query string");
+          assertEqual(new URL(invite).hash.startsWith("#join?"), true, "the payload rides in the hash");
+
+          const scanned = parseJoinFragment(invite);
+          assertEqual(scanned.ok, true, "the parser accepts the link the QR encodes");
+          const direct = parseJoinFragment(minted.fragment);
+          assertEqual(direct.ok, true, "and the stored form still parses");
+          assertEqual(scanned.fragment.roomId, direct.fragment.roomId, "same room");
+          assertEqual(scanned.fragment.roomKey, direct.fragment.roomKey, "same key");
+          assertEqual(scanned.fragment.keyGen, direct.fragment.keyGen, "same generation");
+          assertEqual(scanned.fragment.ownerPub, direct.fragment.ownerPub, "same pinned owner");
+          assertEqual(scanned.fragment.anchor.sig, direct.fragment.anchor.sig, "same anchor");
+        });
+      },
+    },
+    {
+      name: "a scanned link reaches the join dialog already filled",
+      async run() {
+        await withDb(async (db) => {
+          const host = makeHost(db, DEVICE_A);
+          const roomId = await createShelf(host);
+          const minted = value(await host.handle({ id: 2, kind: "pairing-mint", roomId }));
+          const scanned = joinUrl(minted.fragment, "https://app.example");
+
+          // What the dialog receives must be byte-identical to what the paste
+          // field always took, or the camera path and the copy path would run
+          // two different join implementations.
+          assertEqual(
+            inviteFromUrl(scanned),
+            minted.fragment,
+            "the page URL canonicalises back to the stored fragment",
+          );
+          assertEqual(
+            inviteFromUrl("https://app.example/"),
+            null,
+            "a plain page URL carries no invite",
+          );
+        });
+      },
+    },
+    {
+      name: "a link that lost its hash still parses on the path form",
+      async run() {
+        await withDb(async (db) => {
+          const host = makeHost(db, DEVICE_A);
+          const roomId = await createShelf(host);
+          const minted = value(await host.handle({ id: 2, kind: "pairing-mint", roomId }));
+
+          const hash = new URL(joinUrl(minted.fragment, "https://app.example")).hash.slice(1);
+          const parsed = parseJoinFragment(`https://app.example/${hash}`);
+          assertEqual(parsed.ok, true, "the /join?… form is accepted");
+          assertEqual(parsed.fragment.roomId, roomId, "same room");
+          assertEqual(
+            parsed.fragment.roomKey,
+            parseJoinFragment(minted.fragment).fragment.roomKey,
+            "same key",
+          );
+        });
+      },
+    },
+    {
+      name: "a page URL that carries no invite is refused, not crashed on",
+      async run() {
+        for (const text of [
+          "https://app.example/",
+          "https://app.example/#shelf",
+          "https://app.example/#join",
+          "not a url at all",
+        ]) {
+          assertEqual(parseJoinFragment(text).ok, false, `${text} is refused`);
+        }
       },
     },
   ],

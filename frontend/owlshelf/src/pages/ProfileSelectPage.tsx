@@ -13,9 +13,13 @@ import { RoomSyncPill } from "@/components/rooms/SyncStatusPill";
 
 interface ProfileSelectPageProps {
   onSelect: (profile: Profile) => void;
+  /** An invite that arrived by scanning a code or by pasting a link. */
+  invite?: string | null;
+  /** Called once the dialog holds it, so closing does not reopen it. */
+  onInviteConsumed?: () => void;
 }
 
-export function ProfileSelectPage({ onSelect }: ProfileSelectPageProps) {
+export function ProfileSelectPage({ onSelect, invite, onInviteConsumed }: ProfileSelectPageProps) {
   const { profiles, loading, error, addProfile, reload } = useProfiles();
   // Rooms are read separately from profiles: `memberCount` is what tells a card
   // it is a shared shelf, and it lives on the room record, not the profile row.
@@ -23,6 +27,12 @@ export function ProfileSelectPage({ onSelect }: ProfileSelectPageProps) {
   const [addDialogOpen, setAddDialogOpen] = useState(false);
   const [joinDialogOpen, setJoinDialogOpen] = useState(false);
   const [importDialogOpen, setImportDialogOpen] = useState(false);
+
+  // An invite opens the dialog without an effect: the page is open because the
+  // user opened it (local state) or because a link handed it an invite (prop).
+  // Closing clears the invite through `onInviteConsumed`, so the dialog cannot
+  // spring back open on the next render.
+  const showJoinDialog = joinDialogOpen || invite != null;
 
   const shared = new Map(
     rooms
@@ -293,8 +303,15 @@ export function ProfileSelectPage({ onSelect }: ProfileSelectPageProps) {
       />
 
       <JoinRoomDialog
-        open={joinDialogOpen}
-        onClose={() => setJoinDialogOpen(false)}
+        // Remounts when the invite changes, so the form's initial text is the
+        // invite that just arrived even if the dialog was already open.
+        key={invite ?? "manual"}
+        open={showJoinDialog}
+        initialText={invite ?? undefined}
+        onClose={() => {
+          setJoinDialogOpen(false);
+          onInviteConsumed?.();
+        }}
       />
 
       <ImportBackupDialog

@@ -31,6 +31,9 @@ ingress:
     service: http://127.0.0.1:8090
 
   # The WebSocket relay. Enable WebSockets for this hostname in CF.
+  # Universal SSL covers `*.example.com` only: a two-label `relay.app.example.com`
+  # gets no edge certificate (TLS alert 40, before ingress is even consulted) and
+  # needs Total TLS, or move this `/ws` rule onto the app hostname instead.
   - hostname: relay.example.com
     path: /ws
     service: http://127.0.0.1:8092

@@ -56,6 +56,10 @@ def relay_factory():
             ws="websockets-sansio",
             ws_max_size=cfg.frame_cap,
             lifespan="on",
+            # Same value as `main.py`. uvicorn's default rewrites
+            # `scope["client"]` from `X-Forwarded-For`, which would make these
+            # tests exercise a peer address the deployment never sees.
+            proxy_headers=False,
         )
         server = uvicorn.Server(config)
         thread = threading.Thread(target=server.run, daemon=True)

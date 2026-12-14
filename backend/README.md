@@ -32,18 +32,24 @@ silently scraping something else. `/ws` is the only public route — see
 ### The deployment unit (§15.18/O3)
 
 ```bash
+cd backend
 cp relay.example.toml relay.toml     # then edit allowed_origins
-export TUNNEL_TOKEN="…"              # from the Cloudflare dashboard
-export ALLOWED_ORIGINS="https://owlshelf.example"
-docker compose up -d
+cat > .env <<'EOF'
+ALLOWED_ORIGINS=https://app.example.com
+VITE_RELAY_URL=wss://relay.example.com/ws
+EOF
+podman-compose --project-name owlshelf up -d --build
 ```
 
-`compose.yaml` **is** the unit list: two services in one network namespace.
+`compose.yaml` **is** the unit list: the TWO containers, both on the host network
+namespace so the relay sees a loopback peer. cloudflared is deliberately not one
+of them — it runs on the HOST as a systemd service and dials `127.0.0.1`, so no
+`TUNNEL_TOKEN` ever reaches a container (`DEPLOYMENT.md` §1, §3).
 
 | Unit | Bound | Limits |
 | --- | --- | --- |
 | `relay` | `127.0.0.1:8092`, no published port | 512 MB, 1.5 CPU |
-| `cloudflared` | outbound only, shares the relay's namespace | 128 MB |
+| `frontend` | `127.0.0.1:8090`, no published port | 256 MB, 0.5 CPU |
 
 ### Why the topology is not a detail
 

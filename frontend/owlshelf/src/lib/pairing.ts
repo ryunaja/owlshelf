@@ -12,6 +12,20 @@
  *                &s=<b64url signed epoch-1 roster>
  * ```
  *
+ * ── Two carriers, one payload ─────────────────────────────────────────────
+ *
+ * The fragment above is the STORED form. It is also unopenable: `owlshelf:` is
+ * a scheme no OS has registered, so a camera that scans it has nothing to hand
+ * the URL to. What the QR encodes is therefore `joinUrl(...)` — the same
+ * payload on the app's own origin, e.g. `https://app.example/#join?v=1&r=…`,
+ * which the browser opens as the PWA.
+ *
+ * The payload rides in the HASH, never the query. Query strings are sent to the
+ * server, so the room key would land in nginx's access log, in Cloudflare's
+ * logs, and in this page's `Referer`; §6.7's invite is a secret. A fragment is
+ * never transmitted, and `parseJoinFragment` accepts both carriers plus the
+ * `/join?...` path form so a link that lost its `#` still opens.
+ *
  * Three fields are load-bearing and each was a real audit finding:
  *
  *  - **`g` travels WITH the key** (review-2 P0-1). After a rotation the room
@@ -139,6 +153,65 @@ function refuse(reason: JoinReject): ParseResult {
 }
 
 /**
+ * The `join?...` payload inside an invite, whichever carrier it arrived on, or
+ * `null` when the text is not an invite at all.
+ *
+ * Three carriers, one payload — the stored fragment, a minted link's hash, and
+ * a minted link's path. Splitting them out means the field-level checks below
+ * are written once against a single shape instead of once per carrier.
+ */
+function joinPayload(text: string): string | null {
+  // The stored form. A scanner may hand back `owlshelf:join?...` without the
+  // slashes, and `new URL` would read that as pathname `join`.
+  if (text.startsWith(JOIN_SCHEME)) {
+    return text.slice(JOIN_SCHEME.length).replace(/^\/+/, "");
+  }
+
+  let url: URL;
+  try {
+    url = new URL(text);
+  } catch {
+    return null;
+  }
+  if (url.protocol !== "https:" && url.protocol !== "http:") return null;
+  // `#join?...` — what `joinUrl` mints. Kept ahead of the path check because a
+  // link opened from a scan carries the hash and may also carry a stale path.
+  if (url.hash.startsWith(`#${JOIN_HOST}`)) return url.hash.slice(1);
+  // `/join?...` — the same payload for anything that strips or re-encodes the
+  // hash (a QR reader that only understands web URLs, a chat preview).
+  if (url.pathname === `/${JOIN_HOST}`) return `${JOIN_HOST}${url.search}`;
+  return null;
+}
+
+/**
+ * The stored invite as a link an OS can open.
+ *
+ * `owlshelf://` opens nothing on any device that has not registered the scheme,
+ * which is every device — scanning it dead-ends. Pointing at the app's own
+ * origin instead (`<origin>/#join?...`) makes the camera open the browser, and
+ * the PWA reads the hash on boot and raises the join dialog.
+ *
+ * The payload is placed after `#`, deliberately: see this module's header.
+ */
+export function joinUrl(fragment: string, origin: string): string {
+  const payload = joinPayload(fragment.trim());
+  return `${origin.replace(/\/+$/, "")}/#${payload ?? fragment.trim()}`;
+}
+
+/**
+ * The invite carried by a PAGE url, canonicalised back to the stored form.
+ *
+ * The app calls this once on boot with `location.href`: a scanned code lands on
+ * the app with `#join?...`, and the join dialog wants exactly what the paste
+ * field would have taken.
+ */
+export function inviteFromUrl(pageUrl: string): string | null {
+  const payload = joinPayload(pageUrl.trim());
+  if (payload === null) return null;
+  return `${JOIN_SCHEME}//${payload}`;
+}
+
+/**
  * Parse and validate a scanned/pasted fragment.
  *
  * Order matters: cheap shape checks before decoding, and every decode is
@@ -148,15 +221,12 @@ export function parseJoinFragment(text: string): ParseResult {
   const trimmed = text.trim();
   if (trimmed === "") return refuse("not-a-fragment");
 
-  // A scanner may hand back `owlshelf:join?...` without the slashes, and
-  // `new URL` reads that as pathname `join`. Normalise rather than guess.
-  const normalised = trimmed.startsWith(`${JOIN_SCHEME}//`)
-    ? trimmed
-    : `${JOIN_SCHEME}//${trimmed.slice(JOIN_SCHEME.length).replace(/^\/+/, "")}`;
+  const payload = joinPayload(trimmed);
+  if (payload === null) return refuse("not-a-fragment");
 
   let url: URL;
   try {
-    url = new URL(normalised);
+    url = new URL(`${JOIN_SCHEME}//${payload}`);
   } catch {
     return refuse("not-a-fragment");
   }
