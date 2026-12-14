@@ -30,6 +30,7 @@ import { Check, Copy, HardDriveDownload, ShieldAlert, Users, X } from "lucide-re
 import { backup, pairing, useRoomInfo, useSyncHealth } from "@/lib/hooks";
 import { downloadBytes } from "@/lib/download";
 import { describePairingFailure } from "@/lib/pairingErrors";
+import { joinUrl } from "@/lib/pairing";
 import { copyText } from "@/lib/clipboard";
 import { ShareQr } from "./ShareQr";
 import { RestoreBackupPanel } from "./RestoreBackupPanel";
@@ -222,6 +223,12 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
   const fragment = mint !== null && mint.keyGen === keyGen ? (mint.fragment ?? null) : null;
   const mintError = mint !== null && mint.keyGen === keyGen ? (mint.error ?? "") : "";
 
+  // What the QR encodes and what Copy hands over: the SAME payload on the app's
+  // own origin, because `owlshelf://` is a scheme no camera can open. The
+  // payload stays in the hash so the room key never reaches a server log —
+  // `joinUrl` documents why, and `parseJoinFragment` accepts both carriers.
+  const invite = fragment === null ? null : joinUrl(fragment, window.location.origin);
+
   useEffect(() => {
     if (!copied) return;
     const timer = setTimeout(() => setCopied(false), 1_800);
@@ -229,8 +236,8 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
   }, [copied]);
 
   const handleCopy = async () => {
-    if (!fragment) return;
-    const ok = await copyText(fragment);
+    if (!invite) return;
+    const ok = await copyText(invite);
     if (ok) {
       setCopied(true);
       setError("");
@@ -445,9 +452,9 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
             </p>
           ) : canManage ? (
             <>
-              {fragment ? (
+              {invite ? (
                 <div className="share-qr-row">
-                  <ShareQr text={fragment} />
+                  <ShareQr text={invite} />
                   <div className="share-qr-side">
                     <button className="btn-primary" onClick={handleCopy} type="button">
                       {copied ? <Check size={14} strokeWidth={2.4} /> : <Copy size={14} strokeWidth={2} />}
@@ -469,12 +476,12 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
                 <p className="field-hint">Building the invite…</p>
               )}
 
-              {fragment && (
+              {invite && (
                 <details className="share-text-block">
                   <summary>Show as text</summary>
                   <textarea
                     className="field-input share-invite-text"
-                    value={fragment}
+                    value={invite}
                     readOnly
                     rows={4}
                     onFocus={(event) => event.currentTarget.select()}

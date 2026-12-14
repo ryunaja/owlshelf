@@ -17,6 +17,7 @@ import { subscribeDbBlocked, isDbBlocked } from '@/lib/db'
 import { getWorkerClient } from '@/lib/worker/client'
 import { useShelfGone } from '@/lib/hooks'
 import { syncRuntime } from '@/lib/syncRuntime'
+import { inviteFromUrl } from '@/lib/pairing'
 import { RoomGate } from './components/rooms/RoomGate'
 import type { Profile, Location } from './types/item'
 
@@ -73,6 +74,39 @@ function App() {
   const [activeProfile, setActiveProfile] = useState<Profile | null>(null)
   const [activeLocation, setActiveLocation] = useState<Location | null>(null)
   const [searchOrigin, setSearchOrigin] = useState<'location-select' | 'inventory'>('location-select')
+
+  // An invite that arrived by scanning a code or by pasting a link into the
+  // address bar: `#join?...` on this origin. Held here rather than in the page
+  // so the hash-change path and the boot path cannot disagree.
+  const [pageInvite, setPageInvite] = useState<string | null>(() =>
+    inviteFromUrl(window.location.href),
+  )
+
+  // Pasting a link into the address bar of an ALREADY OPEN tab only fires
+  // `hashchange` — the document is not reloaded, so a boot-time read alone
+  // would miss it and the user would land on a shelf, not the join dialog. An
+  // invite is an invitation to join something, so the picker is where they have
+  // to be.
+  useEffect(() => {
+    const onHash = () => {
+      const invite = inviteFromUrl(window.location.href)
+      if (invite === null) return
+      setPageInvite(invite)
+      setScreen('profile-select')
+      setActiveProfile(null)
+      setActiveLocation(null)
+    }
+    window.addEventListener('hashchange', onHash)
+    return () => window.removeEventListener('hashchange', onHash)
+  }, [])
+
+  // The payload is the room key: drop it from the address bar as soon as it is
+  // in state, so it does not survive in history, a screenshot or a share sheet.
+  useEffect(() => {
+    if (pageInvite === null) return
+    if (window.location.hash === '') return
+    window.history.replaceState(null, '', window.location.pathname)
+  }, [pageInvite])
 
   // §15.17: a leave is a purge, and the profile row it deletes IS the room. The
   // screen used to outlive that purge — the tab kept rendering the dead shelf,
@@ -138,9 +172,19 @@ function App() {
     setScreen('inventory')
   }
 
+  // The picker is rendered from two branches (the explicit screen and the
+  // fallback), and both must receive the invite, so it is built once.
+  const profilePicker = (
+    <ProfileSelectPage
+      onSelect={handleProfileSelect}
+      invite={pageInvite}
+      onInviteConsumed={() => setPageInvite(null)}
+    />
+  )
+
   let page: ReactNode
   if (screen === 'profile-select') {
-    page = <ProfileSelectPage onSelect={handleProfileSelect} />
+    page = profilePicker
   } else if (screen === 'location-select' && activeProfile) {
     page = (
       <LocationSelectPage
@@ -169,7 +213,7 @@ function App() {
       />
     )
   } else {
-    page = <ProfileSelectPage onSelect={handleProfileSelect} />
+    page = profilePicker
   }
 
   return (
