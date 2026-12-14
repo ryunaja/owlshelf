@@ -21,17 +21,18 @@
  * `navigator.locks`.
  */
 
-import { createWorkerHost } from "../../src/lib/worker/host.ts";
+import { createWorkerHost, devToolsEnabled } from "../../src/lib/worker/host.ts";
+import { createRoom } from "../../src/lib/rooms.ts";
 import {
   createWorkerClient,
   localTransport,
   startWorkerClient,
 } from "../../src/lib/worker/client.ts";
-import { CommandError } from "../../src/lib/cmd.ts";
+import { CommandError, executeCommand } from "../../src/lib/cmd.ts";
 import { roomHash } from "../../src/lib/envelope.ts";
 import { assert, assertDeepEqual, assertEqual } from "../lib/assert.mjs";
 import { withDb } from "../lib/db.mjs";
-import { DEVICE_A, DEVICE_B, ROOM_A, ROOM_KEY, seedRoom } from "../lib/fixtures.mjs";
+import { DEVICE_A, DEVICE_B, ROOM_A, ROOM_KEY, pubFor, seedRoom } from "../lib/fixtures.mjs";
 
 /** A port that records what the host posts and lets a test push messages in. */
 function fakePort() {
@@ -192,6 +193,42 @@ export default {
       },
     },
     {
+      name: "a release build refuses the dev command surface, and ships everything else",
+      async run() {
+        // Two halves of one decision: `App.tsx` stops importing the panel, and
+        // the handler stops answering `dev-*`. This is the half a page script
+        // would otherwise walk through — `dev-import-room` takes an UNSIGNED
+        // room blob, which is exactly what the roster exists to prevent.
+        assertEqual(devToolsEnabled({ DEV: false }), false, "release build: off");
+        assertEqual(devToolsEnabled({ DEV: false, VITE_DEV_PANEL: "1" }), true, "opt-in on");
+        assertEqual(devToolsEnabled({ DEV: true }), true, "dev server: on");
+        assertEqual(devToolsEnabled(undefined), true, "Node/harness is not a release");
+
+        await withDb(async (db) => {
+          await seedRoom(db);
+          const host = createWorkerHost({ db, getDeviceId: async () => DEVICE_A, devTools: false });
+
+          for (const kind of ["dev-state", "dev-import-room", "dev-export-room", "dev-set-relay"]) {
+            const reply = await host.handle({ id: 1, kind });
+            assertEqual(reply.ok, false, `${kind} is refused`);
+            assertEqual(reply.error.code, "validation", `${kind} names a code`);
+            assert(
+              String(reply.error.message).includes("not available"),
+              `${kind} says why, without leaking a stack`,
+            );
+          }
+
+          // The shipping surface is untouched by the guard.
+          const created = await host.handle({
+            id: 2,
+            kind: "create-profile",
+            data: { name: "Home", type: "personal", avatarEmoji: "🏠" },
+          });
+          assertEqual(created.ok, true, "a real command still runs");
+        });
+      },
+    },
+    {
       name: "move-many reports per item and leaves the failures alone",
       async run() {
         await withDb(async (db) => {
@@ -328,6 +365,63 @@ export default {
           assertEqual(requests.length, 1, "one request went out");
           assertEqual(requests[0].to, "conn-9", "targeted at the member");
           host.stop();
+        });
+      },
+    },
+    {
+      name: "the worker compacts a room past its tail on app open, once",
+      async run() {
+        // §15.7's first trigger. Compaction is a WRITE, so it belongs to the
+        // worker — and it must not run twice for one room at a time, which is
+        // what a burst of `room-add`s from two tabs would otherwise do.
+        await withDb(async (db) => {
+          const { room } = await createRoom(
+            { relayUrl: null, name: "Big", type: "personal", avatarEmoji: "📦" },
+            { db, getDeviceId: async () => DEVICE_A },
+          );
+          for (let i = 0; i < 4; i += 1) {
+            await executeCommand(db, {
+              cmdId: `compact-${i}`,
+              roomId: room.roomId,
+              kind: "putLocation",
+              location: { name: `Shelf ${i}`, icon: "📦", description: "" },
+            });
+          }
+          assertEqual(await db.snapshots.count(), 0, "no snapshot yet");
+
+          const host = createWorkerHost({
+            db,
+            getDeviceId: async () => DEVICE_A,
+            ensureOpen: async () => {},
+            compactionTailOps: 1,
+          });
+          try {
+            await host.handle({ id: 1, kind: "room-add", roomId: room.roomId });
+            await new Promise((resolve) => setTimeout(resolve, 80));
+
+            const snapshot = await db.snapshots.get(room.roomId);
+            assert(snapshot, "the room was compacted on open");
+            assertEqual(await db.snapshots.count(), 1, "exactly one snapshot per room");
+            assertEqual(
+              await db.ops.where("roomId").equals(room.roomId).count(),
+              4,
+              "and nothing was pruned: catch-up cannot serve a snapshot yet",
+            );
+
+            // A second tap of the trigger (another tab's room-add) is a no-op
+            // once the log is inside the tail again.
+            const digest = snapshot.digest;
+            await host.handle({ id: 2, kind: "room-add", roomId: room.roomId });
+            await new Promise((resolve) => setTimeout(resolve, 80));
+            assertEqual(await db.snapshots.count(), 1, "still one snapshot");
+            assertEqual(
+              (await db.snapshots.get(room.roomId)).digest,
+              digest,
+              "and it was not rewritten for a log that is not due",
+            );
+          } finally {
+            host.stop();
+          }
         });
       },
     },
@@ -490,7 +584,7 @@ export default {
           await seedRoom(db, {
             createdBy: DEVICE_B,
             ownerPub: "PUB_OWNER",
-            roster: [{ deviceId: DEVICE_B, role: "owner", addedAt: 0 }],
+            roster: [{ deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "owner", addedAt: 0 }],
           });
           const host = createWorkerHost({ db, getDeviceId: async () => DEVICE_A });
 
@@ -511,7 +605,7 @@ export default {
           await withDb(async (joined) => {
             await seedRoom(joined, {
               ownerPub: "PUB_OWNER",
-              roster: [{ deviceId: DEVICE_B, role: "owner", addedAt: 0 }],
+              roster: [{ deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "owner", addedAt: 0 }],
             });
             const joiner = createWorkerHost({ db: joined, getDeviceId: async () => DEVICE_A });
             const info = await joiner.handle({ id: 3, kind: "room-info", roomId: ROOM_A });
@@ -552,10 +646,17 @@ export default {
 
           const info = await host.handle({ id: 2, kind: "room-info", roomId: ROOM_A });
           assertEqual(info.ok, true, "room-info answered");
-          // `reconnecting` is the state between attempts; `offline` is terminal.
-          // A drop with a live ladder is the former.
-          assertEqual(info.value.status, "reconnecting", "the tab can see it is retrying");
-          assertEqual(info.value.lastClose.code, 1006, "WITH the close code");
+          assertEqual(info.value.lastClose.code, 1006, "the close is readable, WITH its code");
+          // `reconnecting` is the state between attempts and `connecting` is the
+          // next dial already in flight; both mean the ladder is alive, while
+          // `offline` and `exhausted` are terminal. The first backoff is
+          // `random() * base`, so it can be shorter than ANY fixed sleep:
+          // asserting one exact status failed ~7% of runs, so assert the
+          // CONTRACT (a live ladder) instead of a window.
+          assert(
+            ["connecting", "reconnecting"].includes(info.value.status),
+            `the tab can see it is retrying — status ${info.value.status}`,
+          );
 
           const retried = await host.handle({ id: 3, kind: "sync-retry", roomId: ROOM_A });
           assertEqual(retried.ok, true, "retry accepted");

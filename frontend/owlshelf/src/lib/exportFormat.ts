@@ -113,7 +113,13 @@ export type ExportErrorCode =
   | "version"
   | "missing-entry"
   | "unexpected-entry"
-  | "shape";
+  | "shape"
+  /** The archive is sound, but this device may not do what was asked with it —
+   *  a restore, where only the owner or a nominated recovery device may sign the
+   *  reset. Separate from `shape` on purpose: the file is fine, the caller is
+   *  not, and telling the user their backup is broken would send them looking
+   *  for the wrong problem. */
+  | "authority";
 
 export class ExportError extends Error {
   readonly code: ExportErrorCode;

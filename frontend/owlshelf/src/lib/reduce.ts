@@ -144,6 +144,51 @@ function liveRowOf(op: RowOp, content: Record<string, unknown>): Record<string, 
   return next;
 }
 
+/** What one op does to one row, with no database involved. */
+export type OpOutcome = { won: true; row: Record<string, unknown> } | { won: false };
+
+/**
+ * The pure half of the reducer: given a row as it stands, what does this op make
+ * of it?
+ *
+ * Split out for the snapshot fold (7b): a snapshot is DEFINED as the state after
+ * replaying the covered prefix, so building one needs exactly this step over a
+ * Map instead of over Dexie. Sharing the function is the point — a second
+ * implementation of the total order would let a snapshot disagree with the live
+ * reducer, and the disagreement would only appear on a device that adopted it.
+ *
+ * Throws for the same inputs `reduceOp` throws for: an off-room op, an off-room
+ * row, a malformed payload. A caller folding a log it already admitted cannot
+ * hit them, which is why the fold needs no error policy of its own.
+ */
+export function applyOpToRow(
+  existing: Record<string, unknown> | undefined,
+  op: RowOp,
+): OpOutcome {
+  if (op.table === "profiles" && op.rowId !== op.roomId) throw new CrossRoomError(op);
+
+  // Validate before ANY write, win or lose: a malformed payload must never
+  // reach history either, because conflict restore reads it back.
+  const payload = normalizePayload(op.table, op.type, op.payload, { side: "receive" });
+  if (!payload.ok) throw new MalformedPayloadError(op);
+
+  if (existing && !belongsToRoom(op.table, existing, op.roomId)) throw new CrossRoomError(op);
+
+  const current = parseWinnerKey(existing?.winner as string | undefined);
+  if (current && compareOrder(orderKey(op), current) <= 0) return { won: false };
+
+  if (payload.type === "delete") {
+    return { won: true, row: tombstoneOf(op, existing) };
+  }
+  if (payload.type === "resolve") {
+    return {
+      won: true,
+      row: payload.keep === "tombstone" ? tombstoneOf(op, existing) : liveRowOf(op, payload.content),
+    };
+  }
+  return { won: true, row: liveRowOf(op, payload.value) };
+}
+
 /**
  * Apply one op to its row. Assumes it is already inside a transaction.
  *
@@ -153,33 +198,16 @@ function liveRowOf(op: RowOp, content: Record<string, unknown>): Record<string, 
  * row write on a duplicate.
  */
 export async function reduceOp(db: OwlshelfDB, op: RowOp): Promise<"won" | "lost"> {
-  if (op.table === "profiles" && op.rowId !== op.roomId) throw new CrossRoomError(op);
-
-  // Validate before ANY write, win or lose: a malformed payload must never
-  // reach history either, because conflict restore reads it back.
-  const payload = normalizePayload(op.table, op.type, op.payload, { side: "receive" });
-  if (!payload.ok) throw new MalformedPayloadError(op);
-
   const table = db.table(op.table);
   const row = (await table.get(op.rowId)) as Record<string, unknown> | undefined;
-  if (row && !belongsToRoom(op.table, row, op.roomId)) throw new CrossRoomError(op);
 
-  const current = parseWinnerKey(row?.winner as string | undefined);
-  if (current && compareOrder(orderKey(op), current) <= 0) {
+  const outcome = applyOpToRow(row, op);
+  if (!outcome.won) {
     await db.ops.put(op);
     return "lost";
   }
 
-  let next: Record<string, unknown>;
-  if (payload.type === "delete") {
-    next = tombstoneOf(op, row);
-  } else if (payload.type === "resolve") {
-    next = payload.keep === "tombstone" ? tombstoneOf(op, row) : liveRowOf(op, payload.content);
-  } else {
-    next = liveRowOf(op, payload.value);
-  }
-
-  await table.put(next);
+  await table.put(outcome.row);
   await db.ops.put(op);
   return "won";
 }
@@ -246,6 +274,8 @@ export type AdmitOutcome =
   | { status: "dropped"; reason: "unknown-room" | "invalid" };
 
 export interface AdmitOptions {
+  /** Injected wall clock. Drives the HLC receive AND every quarantine stamp, so
+   *  a rejected op is as reproducible under test as an adopted one. */
   now?: () => number;
 }
 
@@ -263,6 +293,7 @@ async function quarantineSlot(
   db: OwlshelfDB,
   op: RowOp,
   reason: QuarantineReason,
+  receivedAt: number,
   opIds?: string[],
 ): Promise<void> {
   const entry: QuarantineEntry = {
@@ -271,7 +302,7 @@ async function quarantineSlot(
     authorSeq: op.authorSeq,
     opId: op.opId,
     reason,
-    receivedAt: Date.now(),
+    receivedAt,
   };
   if (opIds) entry.opIds = opIds;
   await db.quarantine.put(entry);
@@ -304,26 +335,34 @@ export async function admitRemoteOp(
       const room = await readRoom(db, op.roomId);
       if (!room) return { status: "dropped", reason: "unknown-room" };
 
-      // 2. Type + sequence validation. An unknown type once ranked as a put
-      //    and materialized; a fractional seq once buffered in `pending`
-      //    forever because the gap could never fill (audit-2 N14, executed).
-      if (!(op.type in TYPE_RANK)) {
-        // A rejected op still OCCUPIES its slot: the cursor must step over it
-        // or every later op from this author is stranded in `pending` forever
-        // (audit-4 D1/R4-P0-1, executed).
-        await quarantineSlot(db, op, "bad-type");
+      // 2. Sequence shape FIRST. A fractional or non-positive seq is not a slot
+      //    in the contiguous integer sequence at all, so it is `bad-seq`
+      //    whatever else is wrong with the op. The old order let a bad type win
+      //    the label and file the record under a key the cursor can never step
+      //    over, with the diagnostic naming the wrong field (audit 2026-12-14
+      //    #8).
+      if (!Number.isInteger(op.authorSeq) || op.authorSeq <= 0) {
+        // A fractional seq is not a slot in the contiguous integer sequence,
+        // so it is quarantined for the diagnostic and never moves the cursor.
+        await quarantineSlot(db, op, "bad-seq", now());
+        return { status: "quarantined", reason: "bad-seq", cursor: room.cursorIn[op.deviceId] ?? 0 };
+      }
+
+      // 3. Type. An unknown type once ranked as a put and materialized
+      //    (audit-2 N14, executed). `TYPE_RANK` is a plain object, so
+      //    `op.type in TYPE_RANK` also accepted `toString` and `constructor`;
+      //    an own-property check is what actually matches the schema. A
+      //    rejected op still OCCUPIES its slot: the cursor must step over it or
+      //    every later op from this author is stranded in `pending` forever
+      //    (audit-4 D1/R4-P0-1, executed).
+      if (!Object.prototype.hasOwnProperty.call(TYPE_RANK, op.type)) {
+        await quarantineSlot(db, op, "bad-type", now());
         const cursor = await advanceCursor(db, room, op.deviceId, op.authorSeq);
         await writeRoom(db, room);
         return { status: "quarantined", reason: "bad-type", cursor };
       }
-      if (!Number.isInteger(op.authorSeq) || op.authorSeq <= 0) {
-        // A fractional seq is not a slot in the contiguous integer sequence,
-        // so it is quarantined for the diagnostic and never moves the cursor.
-        await quarantineSlot(db, op, "bad-seq");
-        return { status: "quarantined", reason: "bad-seq", cursor: room.cursorIn[op.deviceId] ?? 0 };
-      }
 
-      // 3. Dedup precheck FIRST, clock second.
+      // 4. Dedup precheck FIRST, clock second.
       const existing = await db.ops
         .where("[roomId+deviceId+authorSeq]")
         .equals([op.roomId, op.deviceId, op.authorSeq])
@@ -337,26 +376,26 @@ export async function admitRemoteOp(
         }
         // Same seq, DIFFERENT opId: a fork. Dedup keyed on the seq number
         // alone once hid exactly this (audit-4 R4-P0-3, executed).
-        await quarantineSlot(db, op, "fork", [existing.opId, op.opId]);
+        await quarantineSlot(db, op, "fork", now(), [existing.opId, op.opId]);
         room.forked = true;
         const cursor = await advanceCursor(db, room, op.deviceId, op.authorSeq);
         await writeRoom(db, room);
         return { status: "fork", cursor };
       }
 
-      // 4. Receive clock, non-dups only. A far-ahead peer must advance the
+      // 5. Receive clock, non-dups only. A far-ahead peer must advance the
       //    local clock before this device can mint a lower stamp.
       const clockBefore: Hlc = { ...room.clock };
       const received = receiveHlc(room.clock, { ts: op.hlcTs, counter: op.hlcCounter }, now());
       if (!received.ok) {
-        await quarantineSlot(db, op, "bad-stamp");
+        await quarantineSlot(db, op, "bad-stamp", now());
         const cursor = await advanceCursor(db, room, op.deviceId, op.authorSeq);
         await writeRoom(db, room);
         return { status: "quarantined", reason: "bad-stamp", cursor };
       }
       room.clock = received.clock;
 
-      // 5. Reduce. A rejected op writes ONE quarantine record and NOTHING
+      // 6. Reduce. A rejected op writes ONE quarantine record and NOTHING
       //    else — including no clock advance, so the clock is restored.
       let won: boolean;
       try {
@@ -364,14 +403,14 @@ export async function admitRemoteOp(
       } catch (error) {
         if (error instanceof CrossRoomError) {
           room.clock = clockBefore;
-          await quarantineSlot(db, op, "cross-room");
+          await quarantineSlot(db, op, "cross-room", now());
           const cursor = await advanceCursor(db, room, op.deviceId, op.authorSeq);
           await writeRoom(db, room);
           return { status: "quarantined", reason: "cross-room", cursor };
         }
         if (error instanceof MalformedPayloadError) {
           room.clock = clockBefore;
-          await quarantineSlot(db, op, "bad-type");
+          await quarantineSlot(db, op, "bad-type", now());
           const cursor = await advanceCursor(db, room, op.deviceId, op.authorSeq);
           await writeRoom(db, room);
           return { status: "quarantined", reason: "bad-type", cursor };
@@ -379,9 +418,9 @@ export async function admitRemoteOp(
         throw error;
       }
 
-      // 6. Advance the cursor (duplicates took this path above too).
+      // 7. Advance the cursor (duplicates took this path above too).
       const cursor = await advanceCursor(db, room, op.deviceId, op.authorSeq);
-      // 7. Save the clock for non-dups.
+      // 8. Save the clock for non-dups.
       await writeRoom(db, room);
       return { status: "adopted", opId: op.opId, cursor, won };
     },

@@ -47,18 +47,22 @@ def topology_note(cfg: RelayConfig, bind_host: str) -> tuple[str, str]:
     if bind_host in _LOOPBACK_BINDS and not cfg.trust_forwarded_for:
         return (
             "warning",
-            f"relay is bound to {bind_host} and trust_forwarded_for is OFF: every "
-            f"client behind a local proxy shares ONE ip bucket, so conns_per_ip="
-            f"{cfg.conns_per_ip} caps this relay at {cfg.conns_per_ip} sockets total. "
-            "Set RELAY_TOPOLOGY=tunnel (cloudflared) or RELAY_TOPOLOGY=direct only "
-            "when the peer address really is the client.",
+            (
+                f"relay is bound to {bind_host} and trust_forwarded_for is OFF: every "
+                f"client behind a local proxy shares ONE ip bucket, so conns_per_ip="
+                f"{cfg.conns_per_ip} caps this relay at {cfg.conns_per_ip} sockets total. "
+                "Set RELAY_TOPOLOGY=tunnel (cloudflared) or RELAY_TOPOLOGY=direct only "
+                "when the peer address really is the client."
+            ),
         )
     if cfg.trust_forwarded_for:
         return (
             "info",
-            f"topology=tunnel: CF-Connecting-IP / X-Forwarded-For are trusted from a "
-            f"loopback peer only (bind={bind_host}). A client that is NOT loopback "
-            "still buckets on its own address, so it cannot choose a bucket.",
+            (
+                f"topology=tunnel: CF-Connecting-IP / X-Forwarded-For are trusted from a "
+                f"loopback peer only (bind={bind_host}). A client that is NOT loopback "
+                "still buckets on its own address, so it cannot choose a bucket."
+            ),
         )
     return ("info", f"topology=direct: forwarded headers are ignored (bind={bind_host}).")
 

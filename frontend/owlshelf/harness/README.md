@@ -110,7 +110,7 @@ eviction — those stay with gates A–H in real browsers. Harness-first means
 every gate test that CAN run here runs here first: fast, deterministic,
 debuggable.
 
-The deferred half has its own register: `owlshelf-gate-backlog.md` at the repo
+The deferred half has its own register: `docs/archive/owlshelf-gate-backlog.md` at the repo
 root lists every clause no local run can decide (`RW-*`), with the environment,
 the procedure, and pass criteria. If a row there is open, the gate is not passed
 — a green run here is not evidence about it.

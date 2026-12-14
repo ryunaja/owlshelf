@@ -161,7 +161,7 @@ class Connection:
                 await asyncio.wait_for(self.ws.send_text(raw), cfg.send_deadline)
             except asyncio.CancelledError:
                 return
-            except (TimeoutError, asyncio.TimeoutError):
+            except TimeoutError:
                 await self.close(CloseCode.POLICY_VIOLATION, "send-deadline")
                 return
             except Exception:

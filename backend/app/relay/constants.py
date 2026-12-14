@@ -11,9 +11,11 @@ Two knobs are deliberately NOT here:
 - `FRAME_CAP` is enforced by uvicorn (`--ws-max-size`), not by this process.
   It is still carried in the config so the run command and the config cannot
   drift apart, and `endpoint.handle_frame` re-checks it defensively.
-- `LICENSE_VERIFY_PUBKEY` and `REVOKED_TOKENS_FILE` belong to the paid mailbox
-  (§15.18), which is step 7. Adding them now would imply the relay authorizes
-  something, and it does not (§10).
+- `LICENSE_VERIFY_PUBKEY` and `REVOKED_TOKENS_FILE` belong to the mailbox
+  (§15.18), which is step 7c-A (mailbox, no money) — not 7c-B, the paid half.
+  Adding them now would imply the relay authorizes something, and it does not
+  (§10). 7c-A adds them with the store they gate, and the staging run is what
+  proves them (`docs/archive/owlshelf-gate-backlog.md` RW-H1).
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from __future__ import annotations
 import os
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
+from typing import Any
 
 
 def _split_origins(raw: str) -> tuple[str, ...]:
@@ -123,12 +126,11 @@ def _resolve_trust_forwarded_for(environ: Mapping[str, str] | None = None) -> bo
     if explicit and explicit not in {"0", "1"}:
         raise ValueError(f"TRUST_FORWARDED_FOR must be 0 or 1, got {explicit!r}")
 
-    if topology and explicit:
-        if (explicit == "1") != _TOPOLOGY_TRUST[topology]:
-            raise ValueError(
-                f"RELAY_TOPOLOGY={topology} means trust_forwarded_for="
-                f"{_TOPOLOGY_TRUST[topology]}, but TRUST_FORWARDED_FOR={explicit}"
-            )
+    if topology and explicit and (explicit == "1") != _TOPOLOGY_TRUST[topology]:
+        raise ValueError(
+            f"RELAY_TOPOLOGY={topology} means trust_forwarded_for="
+            f"{_TOPOLOGY_TRUST[topology]}, but TRUST_FORWARDED_FOR={explicit}"
+        )
     if topology:
         return _TOPOLOGY_TRUST[topology]
     if explicit:
@@ -136,7 +138,7 @@ def _resolve_trust_forwarded_for(environ: Mapping[str, str] | None = None) -> bo
     return None
 
 
-def topology_label(cfg: "RelayConfig") -> str:
+def topology_label(cfg: RelayConfig) -> str:
     """`tunnel` / `direct` inferred from the resolved config, for one log line."""
     return "tunnel" if cfg.trust_forwarded_for else "direct"
 
@@ -183,7 +185,7 @@ class RelayConfig:
     # Inbound, per connection. §9 says ~2 MB/s sustained with a ~5 MB burst;
     # §10.1 said "2 MB/min". The token bucket is written in seconds and §9 is
     # the transport contract, so §10.1 is the typo — amended there, and the
-    # derivation is recorded in owlshelf-code-vs-plan.md §7.6.
+    # derivation is recorded in docs/archive/owlshelf-code-vs-plan.md §7.6.
     byte_budget_sustained: int = 2 * 1024 * 1024
     byte_budget_burst: int = 5 * 1024 * 1024
     frame_cap: int = 512 * 1024
@@ -248,9 +250,9 @@ class RelayConfig:
     @classmethod
     def from_env(
         cls,
-        base: "RelayConfig | None" = None,
+        base: RelayConfig | None = None,
         environ: Mapping[str, str] | None = None,
-    ) -> "RelayConfig":
+    ) -> RelayConfig:
         """Defaults (or `base`) plus the env layer (§15.18/O1).
 
         `base` is how `ops.load_config` applies the toml UNDER the env: it passes
@@ -262,7 +264,12 @@ class RelayConfig:
         removes.
         """
         env = os.environ if environ is None else environ
-        values: dict[str, object] = {
+        # `Any`, not `object`: a value's type is the FIELD's type, and `KNOBS`
+        # is the single table that knows both. Nothing statically links
+        # `knob.field` to the dataclass parameter it names, so this one dynamic
+        # line can only be untyped — and spelling it `object` turns it into an
+        # "object is not assignable" error for every field on the dataclass.
+        values: dict[str, Any] = {
             knob.field: knob.parse(env[knob.env])
             for knob in KNOBS
             if _set(env.get(knob.env))
@@ -276,7 +283,7 @@ class RelayConfig:
             return cls(**values)
         return replace(base, **values)
 
-    def with_overrides(self, **kwargs: object) -> "RelayConfig":
+    def with_overrides(self, **kwargs: object) -> RelayConfig:
         """A copy with knobs replaced — how tests shrink a 30s heartbeat to 30ms."""
         return replace(self, **kwargs)
 

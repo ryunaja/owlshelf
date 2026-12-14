@@ -37,6 +37,7 @@ import { META_KEYS, type Room } from "./stores";
 import type {
   BackupExportReply,
   BackupImportReply,
+  BackupRestoreReply,
   MintReply,
   PairingReply,
   RoomInfo,
@@ -285,9 +286,11 @@ export interface UseLocationsResult {
   error: Error | null;
   addLocation: (data: Omit<Location, "id">) => Promise<LocationWithCount>;
   updateLocation: (updated: Location) => Promise<void>;
-  /** Tombstones the location AND its items: the dialog promises "all items
-   *  inside will be permanently deleted", and a tombstoned location with
-   *  live items would leave rows nothing can reach. */
+  /** Tombstones the location AND its items, in ONE command: the dialog promises
+   *  "all items inside will be permanently deleted", and a tombstoned location
+   *  with live items would leave rows nothing can reach. The cascade lives in
+   *  the worker's transaction, not here — a tab-side pre-scan cannot see an
+   *  item that commits between the scan and the delete. */
   deleteLocation: (id: string) => Promise<void>;
 }
 
@@ -336,11 +339,6 @@ export function useLocations(profileId: string): UseLocationsResult {
 
   const deleteLocation = useCallback(async (id: string) => {
     const roomId = await roomOfLocation(id);
-    const items = (await db.items.where("locationId").equals(id).toArray()) as unknown as ItemRow[];
-    for (const item of items) {
-      if (!isVisible(item)) continue;
-      await post({ kind: "deleteItem", roomId, itemId: item.id });
-    }
     await post({ kind: "deleteLocation", roomId, locationId: id });
   }, []);
 
@@ -744,6 +742,19 @@ export const pairing = {
     getClient().then((client) => client.adoptRotation(text)),
   revoke: (roomId: string, deviceId: string): Promise<PairingReply> =>
     getClient().then((client) => client.revokeDevice(roomId, deviceId)),
+  /** Change a member's role. The owner may set any of them; a manager is
+   *  limited to writer ↔ reader, and the worker refuses the rest. */
+  setRole: (
+    roomId: string,
+    deviceId: string,
+    role: "manager" | "writer" | "reader",
+    recovery?: boolean,
+  ): Promise<PairingReply> =>
+    getClient().then((client) => client.setMemberRole(roomId, deviceId, role, recovery)),
+  /** Name a device. Naming yourself works at any role; naming someone else is a
+   *  roster edit, so it needs the owner's (or a manager's) signature. */
+  rename: (roomId: string, deviceId: string, name: string): Promise<PairingReply> =>
+    getClient().then((client) => client.setMemberName(roomId, deviceId, name)),
   leave: (roomId: string): Promise<void> =>
     getClient().then((client) => client.leaveRoom(roomId)),
   /** Accept or ignore a staged relay move (§6.7's trust prompt). */
@@ -764,6 +775,14 @@ export const backup = {
     getClient().then((client) => client.exportBackup(roomId, password)),
   load: (bytes: Uint8Array, password: string, name?: string): Promise<BackupImportReply> =>
     getClient().then((client) => client.importBackup(bytes, password, name)),
+  /**
+   * Replace one shelf's data with the archive's, in place.
+   *
+   * Only offered from a shelf that is already open on this device: a restore is
+   * scoped to a room, and a load (the other button) is what makes a new one.
+   */
+  restore: (roomId: string, bytes: Uint8Array, password: string): Promise<BackupRestoreReply> =>
+    getClient().then((client) => client.restoreBackup(roomId, bytes, password)),
 };
 
 // ─── Sync health (the badge §6.6 asks for) ────────────────────────────────

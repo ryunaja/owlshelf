@@ -17,7 +17,7 @@ import { executeCommand } from "../../src/lib/cmd.ts";
 import { readRoom } from "../../src/lib/roomMeta.ts";
 import { assert, assertEqual } from "../lib/assert.mjs";
 import { disposeDb, freshDb } from "../lib/db.mjs";
-import { DEVICE_A, DEVICE_B, ROOM_A, ROOM_KEY, seedRoom } from "../lib/fixtures.mjs";
+import { DEVICE_A, DEVICE_B, ROOM_A, ROOM_KEY, pubFor, seedRoom } from "../lib/fixtures.mjs";
 import { makeRelay } from "../lib/relay.mjs";
 
 const RELAY = "ws://relay.test/ws";
@@ -32,8 +32,8 @@ const settle = (ms = 120) => new Promise((resolve) => setTimeout(resolve, ms));
  * member), which is a different scenario entirely.
  */
 const ROSTER = [
-  { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-  { deviceId: DEVICE_B, role: "member", addedAt: 0 },
+  { deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 },
+  { deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "writer", addedAt: 0 },
 ];
 
 /** A device: its own database, its own engine, the shared relay. */
@@ -290,7 +290,7 @@ export default {
             );
           },
           {},
-          { a: [{ deviceId: DEVICE_A, role: "owner", addedAt: 0 }] },
+          { a: [{ deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 }] },
         );
       },
     },

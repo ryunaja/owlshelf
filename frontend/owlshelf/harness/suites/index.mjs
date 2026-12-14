@@ -31,6 +31,12 @@ import syncErrors from "./syncErrors.test.mjs";
 import syncHealth from "./syncHealth.test.mjs";
 import roomShare from "./roomShare.test.mjs";
 import rooms from "./rooms.test.mjs";
+import rosterV2 from "./rosterV2.test.mjs";
+import importJoin from "./importJoin.test.mjs";
+import restore from "./restore.test.mjs";
+import snapshot from "./snapshot.test.mjs";
+import catchupSnapshot from "./catchupSnapshot.test.mjs";
+import blobGc from "./blobGc.test.mjs";
 import pairing from "./pairing.test.mjs";
 import syncRuntime from "./syncRuntime.test.mjs";
 import syncStore from "./syncStore.test.mjs";
@@ -65,6 +71,12 @@ export const suites = [
   syncHealth,
   roomShare,
   rooms,
+  rosterV2,
+  importJoin,
+  restore,
+  snapshot,
+  catchupSnapshot,
+  blobGc,
   pairing,
   syncRuntime,
   syncStore,

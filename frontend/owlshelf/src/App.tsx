@@ -1,6 +1,14 @@
 import './index.css'
 import './App.css'
-import { useCallback, useEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useState,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react'
 import { ProfileSelectPage } from './pages/ProfileSelectPage'
 import { LocationSelectPage } from './pages/LocationSelectPage'
 import { InventoryPage } from './pages/InventoryPage'
@@ -9,16 +17,29 @@ import { subscribeDbBlocked, isDbBlocked } from '@/lib/db'
 import { getWorkerClient } from '@/lib/worker/client'
 import { useShelfGone } from '@/lib/hooks'
 import { syncRuntime } from '@/lib/syncRuntime'
-import { SyncPanel } from './dev/SyncPanel'
 import { RoomGate } from './components/rooms/RoomGate'
 import type { Profile, Location } from './types/item'
 
 type Screen = 'profile-select' | 'location-select' | 'inventory' | 'global-search'
 
-/** The dev sync panel is opt-in per URL (`?sync=1`), not per build mode:
- *  `vite preview` serves a production bundle, and that is where the relay and
- *  the PWA are actually exercised. */
-const showSyncPanel = new URLSearchParams(window.location.search).has('sync')
+/** The dev sync panel: an opt-in debugging surface that is NOT in a release.
+ *
+ *  It used to be reachable in any build via `?sync`, which put two things in
+ *  users' hands that the pairing UI deliberately replaced: a relay-URL editor,
+ *  and `importRoom` — an UNSIGNED room hand-off that bypasses the roster
+ *  entirely. It is also 830 lines that no user needs.
+ *
+ *  So it is compiled out unless the build asks for it: `import.meta.env.DEV`
+ *  (`npm run dev`), or `VITE_DEV_PANEL=1` for a production build you want to
+ *  exercise against the real relay and PWA (`vite preview`). The dynamic import
+ *  is what makes it absent rather than merely hidden — with the flag off, the
+ *  chunk is dropped from the bundle.
+ */
+const PANEL_ENABLED = import.meta.env.DEV === true || import.meta.env.VITE_DEV_PANEL === '1'
+const SyncPanel = PANEL_ENABLED
+  ? lazy(() => import('./dev/SyncPanel').then((module) => ({ default: module.SyncPanel })))
+  : null
+const showSyncPanel = PANEL_ENABLED && new URLSearchParams(window.location.search).has('sync')
 
 /** Upgrade-blocking banner (plan §12.6): an older bundle's tab holds a v1
  *  connection it cannot close itself — ask the user to close/reload it. */
@@ -162,7 +183,11 @@ function App() {
       {activeProfile && screen !== 'profile-select' && (
         <RoomGate roomId={activeProfile.id} roomName={activeProfile.name} />
       )}
-      {showSyncPanel && <SyncPanel />}
+      {showSyncPanel && SyncPanel !== null && (
+        <Suspense fallback={null}>
+          <SyncPanel />
+        </Suspense>
+      )}
     </>
   )
 }

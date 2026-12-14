@@ -19,7 +19,7 @@ from typing import Any
 
 from .connection import Connection
 from .constants import CloseCode, RelayConfig
-from .protocol import Hello, Membership, encode, presence_frame
+from .protocol import Hello, Membership, encode, frame_bytes, presence_frame
 
 
 @dataclass
@@ -41,7 +41,7 @@ class Reservation:
     handler awaited the hello for up to `handshake_deadline`, then it mutated
     the registry with no recheck. Every handler arriving inside that window saw
     `total=0` and passed, so the ceiling was exceeded by the number of
-    concurrent handshakes. `RELAY-GAPS.md` G1 reproduced it at `global_cap=1`:
+    concurrent handshakes. Gap G1 reproduced it at `global_cap=1`:
     five hellos, `total=5`.
 
     `settled` makes release idempotent, so the endpoint can call
@@ -296,7 +296,9 @@ class RoomRegistry:
         self.shed_bytes += nbytes
         self.dropped[reason] = self.dropped.get(reason, 0) + 1
 
-    async def _deliver(self, conn: Connection, raw: str, now: float, room_hash: str) -> None:
+    async def _deliver(
+        self, conn: Connection, raw: str, now: float, room_hash: str, nbytes: int
+    ) -> None:
         """Charge, then queue. A refusal SHEDS unless the policy says otherwise.
 
         §10.1: "under global pressure the relay sheds MESSAGES first … it
@@ -308,10 +310,13 @@ class RoomRegistry:
         room: with multiplexing the two differ, and charging the wrong room would
         let one loud shelf spend another shelf's egress budget.
 
+        `nbytes` is the frame's UTF-8 length, measured ONCE by the caller before
+        a fan-out (`frame_bytes`) — §10.1's budgets are in bytes, and measuring
+        per recipient would encode the same 512 KB frame once per socket.
+
         The `disconnect` policy exists only so Gate G can measure the difference
         against the pre-G3 behaviour; it is not a production recommendation.
         """
-        nbytes = len(raw)
         reason = self.charge_egress(room_hash, nbytes, now)
         if reason is not None:
             if self.cfg.shed_policy == "disconnect":
@@ -405,8 +410,9 @@ class RoomRegistry:
         bytes on the wire. Routing them through `_deliver` keeps the accounting
         identical to a fan-out frame and means the shed policy applies here too.
         """
+        raw = encode(msg)
         await self._deliver(
-            conn, encode(msg), time.monotonic() if now is None else now, room_hash
+            conn, raw, time.monotonic() if now is None else now, room_hash, frame_bytes(raw)
         )
 
     # ── Routing ────────────────────────────────────────────────────────────
@@ -443,6 +449,9 @@ class RoomRegistry:
             return
 
         raw = encode(msg)
+        # Measured ONCE, before the fan-out: this is the number §10.1 charges
+        # every recipient, and the number the writer puts on each socket.
+        nbytes = frame_bytes(raw)
         now = time.monotonic()
 
         to = msg.get("to")
@@ -450,13 +459,13 @@ class RoomRegistry:
             target = room.conns.get(to)
             if target is None:
                 return
-            await self._deliver(target, raw, now, member.room_hash)
+            await self._deliver(target, raw, now, member.room_hash, nbytes)
             return
 
         for other in list(room.conns.values()):
             if other.conn_id == sender.conn_id:
                 continue
-            await self._deliver(other, raw, now, member.room_hash)
+            await self._deliver(other, raw, now, member.room_hash, nbytes)
 
     async def broadcast_presence(self, room: Room) -> None:
         """Tell the room who is here (§9 "Presence").
@@ -472,9 +481,10 @@ class RoomRegistry:
         if not room.conns:
             return
         raw = encode(presence_frame(room.conns.keys(), room.room_hash))
+        nbytes = frame_bytes(raw)
         now = time.monotonic()
         for conn in list(room.conns.values()):
-            await self._deliver(conn, raw, now, room.room_hash)
+            await self._deliver(conn, raw, now, room.room_hash, nbytes)
 
     # ── Reaping ────────────────────────────────────────────────────────────
 
@@ -493,6 +503,22 @@ class RoomRegistry:
                 # well-formed hash mints a room (review-2 P2-5).
                 self.room_egress.pop(room_hash, None)
                 reaped.append(room_hash)
+
+        # The abuse maps are swept here too, for the same reason as the bucket
+        # above. Both are keyed by a client-supplied IP and both used to be
+        # cleaned only by the NEXT event for that SAME IP, so a one-off refusal
+        # from an address that never comes back stayed forever (audit
+        # 2026-12-14, gaps).
+        self.banned_until = {
+            ip: until for ip, until in self.banned_until.items() if until > now
+        }
+        for ip in list(self.refusals):
+            fresh = [t for t in self.refusals[ip] if now - t <= self.cfg.ip_churn_window]
+            if fresh:
+                self.refusals[ip] = fresh
+            else:
+                del self.refusals[ip]
+
         return reaped
 
     async def reaper(self) -> None:

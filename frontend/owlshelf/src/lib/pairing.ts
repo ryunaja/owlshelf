@@ -34,8 +34,9 @@
 import { canonicalJson } from "./canonical";
 import { KEY_BYTES, roomKeyBytes } from "./envelope";
 import { PUBLIC_KEY_BYTES, b64urlToBytes, bytesToB64url } from "./keys";
-import { sortMembers, type SignedEpoch } from "./roster";
+import { checkMembers, sortMembers, type SignedEpoch } from "./roster";
 import type { Room, RosterMember } from "./stores";
+import { normalizeDeviceName } from "./deviceName";
 
 export const JOIN_SCHEME = "owlshelf:";
 export const JOIN_HOST = "join";
@@ -104,6 +105,10 @@ export function mintJoinFragment(room: Room): MintResult {
   if (!anchor || anchor.epoch !== 1 || anchor.members.length === 0) {
     return { ok: false, reason: "mint-no-anchor" };
   }
+  // An anchor whose members do not carry keys cannot be verified by a joiner
+  // (roster v2, §5.10). Refusing here is what turns "the room predates v2" into
+  // `repairRosters`, instead of handing out a code that fails on the other side.
+  if (checkMembers(anchor.members) !== null) return { ok: false, reason: "mint-no-anchor" };
 
   const params = new URLSearchParams();
   params.set("v", String(JOIN_VERSION));
@@ -219,7 +224,10 @@ export function parseJoinFragment(text: string): ParseResult {
   } catch {
     return refuse("bad-anchor");
   }
-  const anchor = readAnchor(parsed);
+  // The anchor's owner row must carry the key the fragment pins in `o`: the two
+  // fields are the trust root, and a fragment whose halves disagree is refused
+  // before any signature is looked at.
+  const anchor = readAnchor(parsed, owner);
   if (anchor === null) return refuse("bad-anchor");
 
   return {
@@ -228,8 +236,9 @@ export function parseJoinFragment(text: string): ParseResult {
   };
 }
 
-/** Epoch 1, a non-empty member list, exactly one owner, every field typed. */
-function readAnchor(value: unknown): SignedEpoch | null {
+/** Epoch 1, a non-empty member list, exactly one owner, every member keyed, and
+ *  that owner's key equal to the fragment's `o`. */
+function readAnchor(value: unknown, ownerPub: string): SignedEpoch | null {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
   if (raw.epoch !== 1) return null;
@@ -241,18 +250,42 @@ function readAnchor(value: unknown): SignedEpoch | null {
     if (typeof item !== "object" || item === null) return null;
     const member = item as Record<string, unknown>;
     if (typeof member.deviceId !== "string" || member.deviceId === "") return null;
-    if (member.role !== "owner" && member.role !== "member") return null;
+    if (typeof member.pub !== "string" || member.pub === "") return null;
+    if (
+      member.role !== "owner" &&
+      member.role !== "manager" &&
+      member.role !== "writer" &&
+      member.role !== "reader"
+    ) {
+      return null;
+    }
     if (!Number.isInteger(member.addedAt) || (member.addedAt as number) < 0) return null;
-    members.push({
+    if (member.recovery !== undefined && typeof member.recovery !== "boolean") return null;
+    // The name is part of the signed epoch, so it is read here too: dropping it
+    // would make every anchor that carries one fail its own signature check
+    // ("bad-sig" on an invite that is perfectly good).
+    const name = member.name === undefined ? null : normalizeDeviceName(member.name);
+    if (member.name !== undefined && name === null) return null;
+    const parsedMember: RosterMember = {
       deviceId: member.deviceId,
+      pub: member.pub,
       role: member.role,
       addedAt: member.addedAt as number,
-    });
+    };
+    if (member.recovery === true) parsedMember.recovery = true;
+    if (name !== null) parsedMember.name = name;
+    members.push(parsedMember);
   }
-  if (members.filter((member) => member.role === "owner").length !== 1) return null;
-  if (new Set(members.map((member) => member.deviceId)).size !== members.length) return null;
+  // One structural gate, shared with the mint and the accept paths. A duplicate
+  // id, a key that is not 32 bytes, or two owners all land here.
+  if (checkMembers(members) !== null) return null;
 
-  return { epoch: 1, members: sortMembers(members), sig: raw.sig };
+  const owner = members.find((member) => member.role === "owner");
+  if (!owner || owner.pub !== ownerPub) return null;
+
+  // `signer` is derived, not carried: epoch 1 is owner-signed by construction,
+  // and the QR is smaller for not repeating a deviceId the anchor already names.
+  return { epoch: 1, signer: owner.deviceId, members: sortMembers(members), sig: raw.sig as string };
 }
 
 /** Human copy for each refusal lives in `pairingErrors.ts` and is re-exported

@@ -136,14 +136,6 @@ export interface QuarantineEntry {
   opIds?: string[];
 }
 
-export interface FileRow {
-  roomId: string;
-  hash: string;
-  bytes: Uint8Array<ArrayBuffer>;
-  size: number;
-  contentType: string;
-}
-
 /** meta rows are heterogeneous (deviceId, rooms, prefs): `key` is the only
  *  invariant. */
 export interface MetaRow {
@@ -171,10 +163,49 @@ export interface SnapshotRow {
 
 // ─── Room metadata (plan §6.1 step 2) ──────────────────────────────────────
 
+/** The four roles a roster member can hold (2026-11-25, roster v2).
+ *
+ *  `owner` is the pinned trust root; `manager` may admit and remove members but
+ *  never re-keys or moves the relay; `writer` and `reader` are the everyday
+ *  roles. `reader` is ADVISORY until row ops carry signatures (§5.11): a reader
+ *  today can still write, because the reducer cannot prove who authored a row.
+ *  Saying that in the UI is the honest state, and roles become enforcement when
+ *  authorship does. */
+export const ROSTER_ROLES = ["owner", "manager", "writer", "reader"] as const;
+export type RosterRole = (typeof ROSTER_ROLES)[number];
+
+/**
+ * A member, as the signed epoch carries it.
+ *
+ * `pub` is REQUIRED (roster v2): every member has a key, which is what makes
+ * roles, named recovery devices and a signed admission checkable at all. There
+ * is no compatibility encoding — `feat/sync-core` never shipped a room, and the
+ * standing rule is that only user DATA is owed a migration. A room minted by
+ * this build has keys from epoch 1.
+ *
+ * `recovery` is a FLAG, not a fifth role: a recovery device is still a writer or
+ * reader for everyday purposes, and the flag grants exactly one extra authority
+ * — the in-room restore control op (`mayAuthorizeReset`). It does not admit,
+ * revoke, rotate or rehome.
+ */
 export interface RosterMember {
   deviceId: string;
-  role: "owner" | "member";
+  /** base64url raw Ed25519 public key, 32 bytes. */
+  pub: string;
+  role: RosterRole;
   addedAt: number;
+  recovery?: boolean;
+  /**
+   * A human name for the device, inside the SIGNED roster (§5.10).
+   *
+   * Synced rather than local on purpose: "Renako's iPhone" means the same thing
+   * on every device, and an owner renaming a device is a statement the others
+   * can verify rather than a private note. Optional because an epoch minted
+   * before names existed is still a valid epoch; the UI falls back to a short
+   * device id. A name grants nothing — it is a label inside a signed list, and
+   * `authorizeEpochChange` is what decides who may change it.
+   */
+  name?: string;
 }
 
 export interface Room {
@@ -207,6 +238,40 @@ export interface Room {
   /** Set when a same-seq/different-opId fork is detected (§6.4/R4-P0-3).
    *  Surfaces in sync status as `attention` (§15.14). */
   forked?: boolean;
+  /**
+   * The last signed BASELINE RESET this room accepted (7a's in-room restore).
+   *
+   * A restore replaces the shelf with a backup's row set: every archived row is
+   * re-minted as a fresh `put`, and a live row the archive does not contain gets
+   * an explicit tombstone. It is a high-water mark, not a time machine — the
+   * fresh HLCs beat everything older, so peers converge onto the restore point
+   * with no rewind primitive. This record is the AUTHORISATION for that: who
+   * signed it, under which roster epoch, from which archive (`sourceRoomId` +
+   * `digest`), and the backup's own date (`at`).
+   *
+   * Every field but `sig` also names something a re-serving peer needs, and the
+   * signature is here for the same reason: control ops are not in the op log
+   * (§5.6), so the ONE device that happened to be online when the reset was
+   * broadcast used to be the only one that could ever pass it on. Keeping the
+   * signature lets any device that accepted the reset answer a peer's
+   * `reset-request` with an op that verifies on arrival (`sync.ts`), which is
+   * how the roster head already heals itself.
+   */
+  reset?: {
+    /** `manifest.createdAt` — the date the backup was taken. */
+    at: number;
+    signer: string;
+    /** The roster epoch the signer was a member of when it signed. */
+    epoch: number;
+    /** The archive's room id: which shelf this baseline came from. */
+    sourceRoomId: string;
+    /** The archive's rows-section digest: WHICH rows, exactly. */
+    digest: string;
+    /** The signer's Ed25519 signature over `controlSignatureInput("reset", …)`.
+     *  Stored so a device that was offline can be told by ANY peer that was not,
+     *  not only by the device that ran the restore. */
+    sig: string;
+  };
   // ── The signed roster (plan §6.7, step 6) ───────────────────────────────
   //
   // `roster` above is the DERIVED current membership — the head of the chain,
@@ -218,14 +283,18 @@ export interface Room {
    *  (or minted locally at create). Every roster epoch verifies against it. */
   ownerPub?: string;
   /** Immutable epoch-1 anchor, signed by the owner. Travels in the QR; never
-   *  rewritten, which is what makes it a pin rather than a cache. */
-  rosterAnchor?: { epoch: number; members: RosterMember[]; sig: string };
+   *  rewritten, which is what makes it a pin rather than a cache. `signer` is
+   *  always the owner here — the QR does not carry it, `pairing.ts` derives it
+   *  from the anchor's single owner row. */
+  rosterAnchor?: { epoch: number; signer: string; members: RosterMember[]; sig: string };
   /** Highest epoch this device has adopted. `undefined` on a pre-step-6 room. */
   rosterEpoch?: number;
   /** Every epoch seen, sorted by epoch, holes allowed (a late joiner never saw
    *  the early ones). §8.2's snapshot carries this so a post-compaction joiner
-   *  can still walk the chain from its pinned anchor. */
-  rosterChain?: Array<{ epoch: number; members: RosterMember[]; sig: string }>;
+   *  can still walk the chain from its pinned anchor. `signer` is recorded
+   *  because a manager may sign an epoch (§5.10): re-broadcasting a head needs
+   *  the id whose signature input produced it, and guessing the owner is wrong. */
+  rosterChain?: Array<{ epoch: number; signer: string; members: RosterMember[]; sig: string }>;
   /** Set when a signed `rotate-key` control op says this room moved to a NEW
    *  generation (§6.7 step 3, audit-4 D4/R4-P1-5). The device STOPS minting
    *  and surfaces "re-pair with the owner" — minting into a room nobody will
@@ -243,7 +312,7 @@ export interface Room {
    * It exists for one state: a store whose identity was cleared while the page
    * kept running. The room is then owned by an id nobody holds, this device's
    * new id is not on the roster, and the owner key is gone — permanently
-   * unmanageable (`owlshelf-ownership-succession.md` §4.7). Without this field
+   * unmanageable (`docs/archive/owlshelf-ownership-succession.md` §4.7). Without this field
    * that state is indistinguishable from "I just joined and the owner has not
    * admitted me yet", so the app would either lie ("shared with you by its
    * owner") or cry wolf at every join. Absent on rooms created before it, and on
@@ -273,6 +342,9 @@ export interface RoomImport {
 
 export const META_KEYS = {
   deviceId: "deviceId",
+  /** `{ key, name }` — this device's own name, used when it is stamped into a
+   *  roster (create, join, claim) and as the default when renaming itself. */
+  deviceName: "deviceName",
   /** §15.8: `{ pub, priv }` — the per-device Ed25519 signing keypair
    *  (control-op signatures, §6.7). Exportable by necessity: WebCrypto keys
    *  are not persistable, and a `SharedWorker` dies with the last tab. */

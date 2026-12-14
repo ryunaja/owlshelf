@@ -15,8 +15,10 @@
  *  - **The notice is a pointer, not a credential.** If no peer was connected at
  *    rotation time the signed notice was not delivered, and the dialog says
  *    that plainly rather than claiming a delivery that did not happen. Control
- *    ops are not in the op log yet, so an offline member learns nothing from a
- *    later catch-up (`owlshelf-code-vs-plan.md` §5.6).
+ *    ops are not in the op log yet (`docs/archive/owlshelf-code-vs-plan.md` §5.6), so a
+ *    rotation cannot be healed later — the key moves and the relay routes by its
+ *    hash. The roster head and the baseline reset CAN be, because both are
+ *    re-served on presence (`sync.ts`); that is the difference the copy draws.
  *
  * The QR is minted by the WORKER from the STORED room (`pairing-mint`), never
  * assembled here: the fragment has to carry the current `keyGen` and the pinned
@@ -30,6 +32,7 @@ import { downloadBytes } from "@/lib/download";
 import { describePairingFailure } from "@/lib/pairingErrors";
 import { copyText } from "@/lib/clipboard";
 import { ShareQr } from "./ShareQr";
+import { RestoreBackupPanel } from "./RestoreBackupPanel";
 import { RoomSyncPill } from "./SyncStatusPill";
 
 export interface ShareRoomDialogProps {
@@ -75,8 +78,17 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
   const [error, setError] = useState("");
   const [busyDevice, setBusyDevice] = useState<string | null>(null);
   const [confirmDevice, setConfirmDevice] = useState<string | null>(null);
-  const [revoked, setRevoked] = useState<{ device: string; notified: boolean } | null>(null);
+  const [revoked, setRevoked] = useState<{
+    device: string;
+    notified: boolean;
+    rotated: boolean;
+  } | null>(null);
   const [confirmLeave, setConfirmLeave] = useState(false);
+  /** Which device's name is being edited inline, and the draft. */
+  const [renamingDevice, setRenamingDevice] = useState<string | null>(null);
+  const [nameDraft, setNameDraft] = useState("");
+  const [savingName, setSavingName] = useState<string | null>(null);
+  const [renameNotice, setRenameNotice] = useState("");
   const [leaving, setLeaving] = useState(false);
   // Backup state is local to the form: the password must not survive the
   // dialog, and a completed export is a one-shot fact, not a subscription.
@@ -86,10 +98,20 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
   const [exporting, setExporting] = useState(false);
   const [exportError, setExportError] = useState("");
   const [exportWarnings, setExportWarnings] = useState<string[] | null>(null);
+  // Restoring is the OTHER half of the backup section: it writes into THIS
+  // shelf instead of making a new one, so it is scoped to the room, not to the
+  // file the user happens to be holding.
+  const [restoreOpen, setRestoreOpen] = useState(false);
 
   const keyGen = room?.keyGen ?? 0;
   const me = info?.deviceId ?? null;
   const isOwner = info?.isOwner ?? false;
+  /**
+   * Owner OR manager: may take a writer/reader off the list. Separate from
+   * `isOwner` because a manager can manage the list but cannot rotate the key —
+   * and that difference is the whole copy of the confirm step below.
+   */
+  const canManage = info?.canManage ?? false;
   /**
    * The worker could not read this device's id. That is UNKNOWN ownership, not
    * "somebody else owns it": on a fresh profile whose id read failed, the old
@@ -102,22 +124,75 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
    * This store created the shelf and no longer holds the identity that did, so
    * nothing here can manage it — and nothing can fix it from this device. The
    * only honest action is to say so and offer to remove the unusable copy.
-   * `owlshelf-ownership-succession.md` §4.7.
+   * `docs/archive/owlshelf-ownership-succession.md` §4.7.
    */
   const orphaned = info?.orphaned ?? false;
   const members = room?.roster ?? [];
   const online = new Set(info?.peers ?? []);
+  /**
+   * Whether the Remove control is offered for a member.
+   *
+   * The same rules the worker enforces, mirrored so the button is not offered
+   * for an action that would be refused: an owner may remove anyone but itself;
+   * a manager may only remove a plain writer or reader — not the owner, not
+   * another manager, and not a recovery device, because the flag is an authority
+   * the owner handed out.
+   */
+  const canRemove = (member: (typeof members)[number]): boolean => {
+    if (!canManage || me === null || member.deviceId === me) return false;
+    if (isOwner) return true;
+    return member.role !== "owner" && member.role !== "manager" && member.recovery !== true;
+  };
+
+  /**
+   * Whether the role control is offered for a member.
+   *
+   * Mirrors `setMemberRole`: the owner row is not editable here (handing the
+   * shelf to another device is succession, not a dropdown), you cannot change
+   * your own role, and a manager may only flip a plain writer/reader.
+   */
+  const canSetRole = (member: (typeof members)[number]): boolean => {
+    if (!canManage || me === null) return false;
+    if (member.deviceId === me || member.role === "owner") return false;
+    if (isOwner) return true;
+    if (member.recovery === true) return false;
+    return member.role === "writer" || member.role === "reader";
+  };
+
+  /** The roles this viewer may assign to that member. */
+  const roleOptionsFor = (member: (typeof members)[number]): Array<
+    "manager" | "writer" | "reader"
+  > => (isOwner ? ["manager", "writer", "reader"] : member.role === "owner" ? [] : ["writer", "reader"]);
+
+  /** The recovery flag is an authority the OWNER hands out, never a manager. */
+  const canSetRecovery = (member: (typeof members)[number]): boolean =>
+    isOwner && me !== null && member.deviceId !== me && member.role !== "owner";
+
+  /**
+   * Who may rename a device. Naming yourself is always allowed — it is a
+   * statement about your own device — and `setMemberName` accepts it at any
+   * role. Renaming somebody else needs a signed epoch, so it is owner/manager,
+   * and a manager only over the devices it can already remove.
+   */
+  const canRename = (member: (typeof members)[number]): boolean => {
+    if (me === null) return false;
+    if (member.deviceId === me) return true;
+    if (!canManage) return false;
+    return isOwner || member.role === "writer" || member.role === "reader";
+  };
 
   // Re-mint whenever the room's generation moves: after a revoke the owner must
   // hand out the NEW code, and a code from the old generation would send the
   // recipient straight back to a hash nobody reads (§6.7 step 4).
   //
-  // Only the OWNER mints. A member holds the room key and could build a
-  // fragment, but §6.7 makes the owner the only distributor — and a member
-  // screen that quietly held a live key string in state would be the wrong
-  // default even if it never rendered it.
+  // Owner AND manager mint (§5.10). A manager can already admit a writer or
+  // reader by signing an epoch, so withholding the invite would hide a control
+  // without taking the capability away — the invite is only how the key travels.
+  // A plain member never mints: it holds the key but may not enlarge the roster,
+  // and a screen that kept a live key string in state would be the wrong default
+  // even when it never rendered it.
   useEffect(() => {
-    if (!isOwner) return;
+    if (!canManage) return;
     let cancelled = false;
     void pairing
       .mint(roomId)
@@ -139,7 +214,7 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
     return () => {
       cancelled = true;
     };
-  }, [roomId, keyGen, isOwner]);
+  }, [roomId, keyGen, canManage]);
 
   // A stale mint (previous generation) is treated as "not yet" rather than
   // shown: displaying the old code for a frame is how someone scans the wrong
@@ -173,12 +248,66 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
         setError(describePairingFailure(reply.reason));
         return;
       }
-      setRevoked({ device: deviceId, notified: reply.notified ?? false });
+      setRevoked({
+        device: deviceId,
+        notified: reply.notified ?? false,
+        // Absent means "the worker predates this field"; the safe reading is
+        // that no key was rotated, because claiming rotation that did not
+        // happen is the error that gets someone hurt.
+        rotated: reply.rotated ?? false,
+      });
       setConfirmDevice(null);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not remove that device.");
     } finally {
       setBusyDevice(null);
+    }
+  };
+
+  const handleRole = async (
+    deviceId: string,
+    role: "manager" | "writer" | "reader",
+    recovery?: boolean,
+  ) => {
+    setBusyDevice(deviceId);
+    setError("");
+    try {
+      const reply = await pairing.setRole(roomId, deviceId, role, recovery);
+      // The roster comes back through `useRoomInfo`'s liveQuery, so a refusal
+      // shows up as "the row did not change" — never as a silent success.
+      if (!reply.ok) setError(describePairingFailure(reply.reason));
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not change that role.");
+    } finally {
+      setBusyDevice(null);
+    }
+  };
+
+  const handleRename = async (deviceId: string) => {
+    setSavingName(deviceId);
+    setError("");
+    try {
+      const reply = await pairing.rename(roomId, deviceId, nameDraft);
+      if (!reply.ok) {
+        setError(describePairingFailure(reply.reason));
+        return;
+      }
+      setRenamingDevice(null);
+      // Two different truths, and the dialog must not blur them: a device that
+      // cannot sign an epoch (a plain writer/reader naming itself) has written a
+      // LOCAL name only, while a signed rename simply found nobody to tell.
+      const localOnly = deviceId === me && !canManage;
+      setRenameNotice(
+        localOnly
+          ? "Saved on this device. The other devices will show it once the owner renames it from theirs."
+          : reply.notified === true
+            ? ""
+            : "Saved. No other device was reachable, so they will see it on the next sync.",
+      );
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not save that name.");
+    } finally {
+      setSavingName(null);
     }
   };
 
@@ -240,7 +369,9 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
         <div className="dialog-header">
           <div>
             <h2 id="share-room-title" className="dialog-title">
-              {isOwner ? `Share “${roomName}”` : `“${roomName}” devices`}
+              {/* A manager shares too now (§5.10), so the title is the same
+                  verb for both; the subtitle carries the difference. */}
+              {canManage ? `Share “${roomName}”` : `“${roomName}” devices`}
             </h2>
             <p className="dialog-subtitle">
               {identityUnknown
@@ -249,7 +380,9 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
                   ? "The device that created this shelf is no longer in this browser, so it cannot be managed from here."
                   : isOwner
                     ? "One code, one shelf. Share it in person or through a channel you trust."
-                    : "This shelf was shared with you by its owner."}
+                    : canManage
+                      ? "You can add devices and take one off this list. Only the owner can change the shelf key."
+                      : "This shelf was shared with you by its owner."}
             </p>
           </div>
           <button className="dialog-close" onClick={onClose} aria-label="Close">
@@ -265,13 +398,26 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
               <ShieldAlert size={16} strokeWidth={2} />
               <div>
                 <p className="share-callout-title">
-                  Removed {shortId(revoked.device)}. The key is new.
+                  {revoked.rotated
+                    ? `Removed ${shortId(revoked.device)}. The key is new.`
+                    : `Removed ${shortId(revoked.device)} from the list.`}
                 </p>
                 <p className="share-callout-detail">
-                  {revoked.notified
-                    ? "That device was connected and has been told to stop writing. It still holds the old key, so its copy is not erased."
-                    : "That device was not connected, so it was not told. It still holds the old key and keeps writing to its own copy until it re-pairs — the copy is not erased either way."}
-                  {" "}Hand the new code below to every device you want to keep.
+                  {revoked.rotated ? (
+                    <>
+                      {revoked.notified
+                        ? "That device was connected and has been told to stop writing. It still holds the old key, so its copy is not erased."
+                        : "That device was not connected, so it was not told. It still holds the old key and keeps writing to its own copy until it re-pairs — the copy is not erased either way."}
+                      {" "}Hand the new code below to every device you want to keep.
+                    </>
+                  ) : (
+                    <>
+                      Its copy of the shelf key still works, so it can still read this shelf and
+                      still write to its own copy — it just does not count as a device here any
+                      more. Only the owner can re-key the shelf, and that is what actually cuts it
+                      off.
+                    </>
+                  )}
                 </p>
               </div>
             </div>
@@ -297,7 +443,7 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
               holds the key, but no device can be added, removed or re-keyed again. Relay:{" "}
               {room?.relayUrl ?? "none set"} · key generation {keyGen}
             </p>
-          ) : isOwner ? (
+          ) : canManage ? (
             <>
               {fragment ? (
                 <div className="share-qr-row">
@@ -310,6 +456,8 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
                     <p className="field-hint">
                       Anyone with this code can read and edit this shelf. It contains the room
                       key — treat it like a password.
+                      {!isOwner &&
+                        " A device that joins from your invite is added as a writer; only the owner can make one a manager."}
                     </p>
                   </div>
                 </div>
@@ -380,65 +528,191 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
               {members.map((member) => {
                 const self = me !== null && member.deviceId === me;
                 const pending = confirmDevice === member.deviceId;
+                const editing = renamingDevice === member.deviceId;
+                const roles = roleOptionsFor(member);
                 return (
                   <li key={member.deviceId} className="share-member">
+                    {/* Line 1 is WHO the device is, and it owns the full width:
+                        the name used to render as "Lin…" because a role control,
+                        a recovery toggle and two buttons were sharing the row. */}
                     <div className="share-member-body">
-                      <span className="share-member-id">
-                        {self ? "This device" : shortId(member.deviceId)}
-                      </span>
-                      <span className="share-badges">
-                        <span className={`share-badge share-badge--${member.role}`}>
-                          {member.role}
+                      {editing ? (
+                        <input
+                          className="share-name-input"
+                          type="text"
+                          value={nameDraft}
+                          maxLength={48}
+                          autoFocus
+                          aria-label="Device name"
+                          onChange={(event) => setNameDraft(event.target.value)}
+                          onKeyDown={(event) => {
+                            if (event.key === "Enter") void handleRename(member.deviceId);
+                            if (event.key === "Escape") setRenamingDevice(null);
+                          }}
+                        />
+                      ) : (
+                        <span className="share-member-id">
+                          {/* The name is the label; the id stays reachable in the
+                              tooltip, because it is what a log line or a second
+                              device's screen will say if the name is ambiguous. */}
+                          <span className="share-member-name" title={member.deviceId}>
+                            {member.name ?? (self ? "This device" : shortId(member.deviceId))}
+                          </span>
+                          {self && <span className="share-badge share-badge--self">you</span>}
+                          {member.name === undefined && !self && (
+                            <span className="share-member-unnamed" title={member.deviceId}>
+                              unnamed
+                            </span>
+                          )}
                         </span>
+                      )}
+                    </div>
+
+                    {/* Line 2 is WHAT IT MAY DO (left) and WHAT YOU MAY DO (right),
+                        in that order on every row, so the eye finds them. */}
+                    <div className="share-member-meta">
+                      <span className="share-badges">
+                        {canSetRole(member) ? (
+                          <select
+                            className="share-role-select"
+                            aria-label={`Role for ${member.name ?? shortId(member.deviceId)}`}
+                            value={member.role}
+                            disabled={busyDevice === member.deviceId}
+                            onChange={(event) =>
+                              void handleRole(
+                                member.deviceId,
+                                event.target.value as "manager" | "writer" | "reader",
+                                member.recovery,
+                              )
+                            }
+                          >
+                            {roles.map((role) => (
+                              <option key={role} value={role}>
+                                {role}
+                              </option>
+                            ))}
+                          </select>
+                        ) : (
+                          <span className={`share-badge share-badge--${member.role}`}>
+                            {member.role}
+                          </span>
+                        )}
+                        {canSetRecovery(member) ? (
+                          <label className="share-badge share-badge--recovery share-recovery-toggle">
+                            <input
+                              type="checkbox"
+                              checked={member.recovery === true}
+                              disabled={busyDevice === member.deviceId}
+                              onChange={(event) => {
+                                // `canSetRecovery` already excludes the owner row;
+                                // this is the type narrowing of that fact.
+                                if (member.role === "owner") return;
+                                void handleRole(member.deviceId, member.role, event.target.checked);
+                              }}
+                            />
+                            recovery
+                          </label>
+                        ) : (
+                          member.recovery === true && (
+                            <span
+                              className="share-badge share-badge--recovery"
+                              title="May authorise a restore"
+                            >
+                              recovery
+                            </span>
+                          )
+                        )}
                         {online.has(member.deviceId) && (
                           <span className="share-badge share-badge--online">online</span>
                         )}
                       </span>
-                    </div>
-                    {isOwner && member.role !== "owner" && (
-                      <div className="share-member-actions">
-                        {pending ? (
-                          <>
-                            <button
-                              className="btn-ghost share-danger"
-                              type="button"
-                              disabled={busyDevice === member.deviceId}
-                              onClick={() => void handleRevoke(member.deviceId)}
-                            >
-                              {busyDevice === member.deviceId ? "Removing…" : "Remove"}
-                            </button>
-                            <button
-                              className="btn-ghost"
-                              type="button"
-                              onClick={() => setConfirmDevice(null)}
-                            >
-                              Cancel
-                            </button>
-                          </>
-                        ) : (
+
+                      {editing ? (
+                        <div className="share-member-actions">
                           <button
-                            className="btn-ghost"
+                            className="btn-ghost share-action"
                             type="button"
-                            onClick={() => {
-                              setConfirmDevice(member.deviceId);
-                              setError("");
-                            }}
+                            onClick={() => setRenamingDevice(null)}
                           >
-                            Remove…
+                            Cancel
                           </button>
-                        )}
-                      </div>
-                    )}
+                          <button
+                            className="btn-primary share-action"
+                            type="button"
+                            disabled={savingName === member.deviceId}
+                            onClick={() => void handleRename(member.deviceId)}
+                          >
+                            {savingName === member.deviceId ? "Saving…" : "Save"}
+                          </button>
+                        </div>
+                      ) : (
+                        (canRename(member) || canRemove(member)) && (
+                          <div className="share-member-actions">
+                            {canRename(member) && (
+                              <button
+                                className="btn-ghost share-action"
+                                type="button"
+                                onClick={() => {
+                                  setNameDraft(member.name ?? "");
+                                  setRenamingDevice(member.deviceId);
+                                  setRenameNotice("");
+                                  setError("");
+                                }}
+                              >
+                                Rename…
+                              </button>
+                            )}
+                            {canRemove(member) &&
+                              (pending ? (
+                                <>
+                                  <button
+                                    className="btn-ghost share-action"
+                                    type="button"
+                                    onClick={() => setConfirmDevice(null)}
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    className="btn-ghost share-action share-danger"
+                                    type="button"
+                                    disabled={busyDevice === member.deviceId}
+                                    onClick={() => void handleRevoke(member.deviceId)}
+                                  >
+                                    {busyDevice === member.deviceId ? "Removing…" : "Remove"}
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  className="btn-ghost share-action share-danger"
+                                  type="button"
+                                  onClick={() => {
+                                    setConfirmDevice(member.deviceId);
+                                    setError("");
+                                  }}
+                                >
+                                  Remove…
+                                </button>
+                              ))}
+                          </div>
+                        )
+                      )}
+                    </div>
                   </li>
                 );
               })}
             </ul>
 
+            {renameNotice !== "" && (
+              <p className="field-hint" role="status">
+                {renameNotice}
+              </p>
+            )}
+
             {confirmDevice !== null && (
               <p className="share-warning" role="alert">
-                Removing a device changes the shelf key. Every device — including this one —
-                must re-pair with the new code, and the removed device keeps the copy it
-                already has.
+                {isOwner
+                  ? "Removing a device changes the shelf key. Every device — including this one — must re-pair with the new code, and the removed device keeps the copy it already has."
+                  : "This takes the device off the list, but it does NOT change the shelf key: that device can still read this shelf and still counts nowhere until the owner re-keys it. Ask the owner to re-key if you need it cut off."}
               </p>
             )}
 
@@ -464,7 +738,14 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
             <p className="share-members-title">
               <HardDriveDownload size={13} strokeWidth={2} /> Backup
             </p>
-            {!exportOpen ? (
+            {restoreOpen ? (
+              <RestoreBackupPanel
+                roomId={roomId}
+                roomName={roomName}
+                mayRestore={info?.mayRestore ?? false}
+                onCancel={() => setRestoreOpen(false)}
+              />
+            ) : !exportOpen ? (
               <>
                 <p className="field-hint">
                   Save an encrypted copy of this shelf — its rows and photos. It does not
@@ -478,17 +759,31 @@ function ShareRoomBody({ roomId, roomName, onClose, onLeft }: ShareRoomBodyProps
                     only way to carry its items and photos to a shelf you can manage.
                   </p>
                 )}
-                <button
-                  className="btn-ghost"
-                  type="button"
-                  onClick={() => {
-                    setExportOpen(true);
-                    setExportWarnings(null);
-                    setExportError("");
-                  }}
-                >
-                  Export a backup…
-                </button>
+                <div className="share-leave-actions">
+                  <button
+                    className="btn-ghost"
+                    type="button"
+                    onClick={() => {
+                      setExportOpen(true);
+                      setExportWarnings(null);
+                      setExportError("");
+                    }}
+                  >
+                    Export a backup…
+                  </button>
+                  {/* Restoring needs the shelf's own key to sign the reset, and an
+                      orphaned shelf has no device here that can — so the button is
+                      absent rather than offered and refused. */}
+                  {!orphaned && (
+                    <button
+                      className="btn-ghost"
+                      type="button"
+                      onClick={() => setRestoreOpen(true)}
+                    >
+                      Restore into this shelf…
+                    </button>
+                  )}
+                </div>
               </>
             ) : (
               <>

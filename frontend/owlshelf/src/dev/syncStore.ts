@@ -86,7 +86,7 @@ const INITIAL: SyncSnapshot = {
   rooms: [],
   deviceId: null,
   identityTrace: [],
-  relayUrl: DEFAULT_RELAY_URL,
+  relayUrl: DEFAULT_RELAY_URL ?? "",
   ops: 0,
   outbox: { pending: 0, acked: 0, dead: 0 },
   cursorIn: {},
@@ -197,7 +197,7 @@ export class SyncStore {
     this.set({
       roomId: selected.roomId,
       rooms: rooms.map((r) => r.roomId),
-      ...(changed ? { relayUrl: selected.relayUrl ?? DEFAULT_RELAY_URL } : {}),
+      ...(changed ? { relayUrl: selected.relayUrl ?? DEFAULT_RELAY_URL ?? undefined } : {}),
       error: null,
     });
     await this.refresh();
@@ -234,7 +234,7 @@ export class SyncStore {
     if (!room) return;
     this.set({
       roomId,
-      relayUrl: room.relayUrl ?? DEFAULT_RELAY_URL,
+      relayUrl: room.relayUrl ?? DEFAULT_RELAY_URL ?? undefined,
       cursorIn: room.cursorIn,
       peerCursors: room.peerCursors ?? {},
       lastSeen: room.lastSeen ?? {},

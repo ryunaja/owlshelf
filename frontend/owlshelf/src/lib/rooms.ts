@@ -31,13 +31,21 @@
 import type { OwlshelfDB } from "./db";
 import { bytesToB64url, getDeviceKeys, sign, type DeviceKeys } from "./keys";
 import { parseJoinFragment, type JoinFragment, type JoinReject } from "./pairing";
-import { mintEpoch, sortMembers, verifyEpoch } from "./roster";
+import { checkMembers, isPublicKey, mintEpoch, sortMembers, verifyEpoch, type SignedEpoch } from "./roster";
 import { listRooms, readRoom, roomMetaKey, writeRoom } from "./roomMeta";
 import { CommandError } from "./cmd";
-import { mintRotateKey, type ControlOp } from "./control";
+import {
+  applyControlOp,
+  canMintControl,
+  canMintRoster,
+  mintRosterEpoch,
+  mintRotateKey,
+  type ControlOp,
+} from "./control";
 import type { Profile } from "../types/item";
 import type { RoomReject } from "./pairingErrors";
 import type { Room, RosterMember } from "./stores";
+import { getDeviceName, normalizeDeviceName, setDeviceName } from "./deviceName";
 
 /** §6.7 step 3: how long the owner serves the rotation notice from the old
  *  hash. 30 days, per the plan. */
@@ -59,6 +67,7 @@ async function resolve(deps: RoomDeps): Promise<{
   now: number;
   uuid: () => string;
   random: (bytes: number) => Uint8Array;
+  deviceName: string;
 }> {
   return {
     db: deps.db,
@@ -67,6 +76,10 @@ async function resolve(deps: RoomDeps): Promise<{
     now: (deps.now ?? Date.now)(),
     uuid: deps.uuid ?? (() => crypto.randomUUID()),
     random: deps.random ?? ((bytes: number) => crypto.getRandomValues(new Uint8Array(bytes))),
+    // The name this device puts on its own roster row (§5.10). Read here so
+    // every minting path stamps the same text it will later answer a rename
+    // with.
+    deviceName: await getDeviceName(deps.db),
   };
 }
 
@@ -101,12 +114,16 @@ export async function createRoom(
   input: CreateRoomInput,
   deps: RoomDeps,
 ): Promise<{ room: Room; profile: Profile }> {
-  const { db, deviceId, keys, now, random } = await resolve(deps);
+  const { db, deviceId, keys, now, random, deviceName } = await resolve(deps);
 
   const roomId = mintRoomId(deviceId, random);
   const roomKey = bytesToB64url(random(32));
-  const members: RosterMember[] = [{ deviceId, role: "owner", addedAt: now }];
-  const anchor = await mintEpoch(roomId, deviceId, keys.priv, 1, members);
+  // The owner is a member like any other, with a key (roster v2, §5.10): the
+  // epoch-1 anchor is what every later epoch's owner row is compared against.
+  // Its NAME rides along so the first screen a peer sees says "Renako's iPhone"
+  // instead of eight characters of a UUID.
+  const members: RosterMember[] = [{ deviceId, pub: keys.pub, role: "owner", addedAt: now, name: deviceName }];
+  const anchor = await mintEpoch(roomId, { deviceId, pub: keys.pub, priv: keys.priv }, 1, members);
 
   const room: Room = {
     roomId,
@@ -178,26 +195,39 @@ async function repairOne(
   room: Room,
   ctx: { db: OwlshelfDB; deviceId: string; keys: DeviceKeys; now: number },
 ): Promise<RepairOutcome> {
-  if (room.rosterAnchor) return "has-roster";
+  // A room whose anchor predates roster v2 carries members with no `pub` (and
+  // the old two-role vocabulary). Nothing can verify that anchor now, so it is
+  // treated as absent and re-anchored from what survives the v2 shape check —
+  // re-signing epoch 1 is exactly what a repair is for, and the alternative
+  // (refusing forever) leaves a room the owner can neither share nor manage.
+  // `feat/sync-core` never shipped a room, so every room in this state is a dev
+  // room whose owner is doing this repair.
+  if (room.rosterAnchor && checkMembers(room.rosterAnchor.members) === null) return "has-roster";
   if (typeof room.ownerPub === "string" && room.ownerPub !== ctx.keys.pub) return "not-this-device";
 
   // Keep the members the room already knows about: a room that had admitted a
-  // peer before losing its anchor must not silently drop that peer. A stale
-  // owner row is replaced by THIS device, because that is who is signing.
-  const kept: RosterMember[] =
-    Array.isArray(room.roster) && room.roster.length > 0
-      ? room.roster.map((member) =>
-          member.role === "owner" ? { ...member, deviceId: ctx.deviceId } : member,
-        )
-      : [];
-  // An anchor with no owner is unverifiable (`ownerOf` returns null and every
-  // joiner refuses it), so a roster that somehow lost its owner row gets this
-  // device as owner rather than being signed into an invalid epoch.
-  const members: RosterMember[] = kept.some((member) => member.role === "owner")
-    ? kept
-    : [{ deviceId: ctx.deviceId, role: "owner", addedAt: ctx.now }, ...kept];
+  // peer before losing its anchor must not silently drop that peer. A member
+  // that fails the v2 shape check — no key, the retired `member` role — cannot
+  // be carried into a signed epoch at all, so it is dropped and can be admitted
+  // again (it still holds the room key, so re-adding escalates nothing). The
+  // owner slot is always THIS device: that is who is signing.
+  const kept: RosterMember[] = (Array.isArray(room.roster) ? room.roster : []).filter(
+    (member) =>
+      member.deviceId !== ctx.deviceId &&
+      (member.role === "manager" || member.role === "writer" || member.role === "reader") &&
+      isPublicKey(member.pub),
+  );
+  const members: RosterMember[] = [
+    { deviceId: ctx.deviceId, pub: ctx.keys.pub, role: "owner", addedAt: ctx.now },
+    ...kept,
+  ];
 
-  const anchor = await mintEpoch(room.roomId, ctx.deviceId, ctx.keys.priv, 1, members);
+  const anchor = await mintEpoch(
+    room.roomId,
+    { deviceId: ctx.deviceId, pub: ctx.keys.pub, priv: ctx.keys.priv },
+    1,
+    members,
+  );
 
   await writeRoom(ctx.db, {
     ...room,
@@ -291,16 +321,40 @@ export async function joinRoom(
     rosterChain: [fragment.anchor],
   };
 
-  await db.transaction("rw", db.meta, db.profiles, async () => {
-    await writeRoom(db, room);
-    await db.table("profiles").put({
-      id: fragment.roomId,
-      name: deps.profileName ?? "Shared shelf",
-      type: "personal",
-      avatarEmoji: "👤",
-      deletedAt: null,
-    });
-  });
+  await db.transaction(
+    "rw",
+    [db.meta, db.profiles, db.outbox, db.pending, db.quarantine, db.files, db.snapshots],
+    async () => {
+      // A join is a FRESH device-local incarnation of this room id, so nothing
+      // derived from an earlier one may survive: the cursors start empty and
+      // the key changes, so an outbox entry, quarantine slot, blob or snapshot
+      // left behind could never be explained by the new log. The emptiness
+      // check above only proves the ROW tables are empty — a crashed leave or
+      // an earlier import can leave these stores populated (audit 2026-12-14
+      // #5). Same purge set as `leaveRoom`, minus the rows a join is about to
+      // build.
+      await db.outbox.filter((row) => row.roomId === fragment.roomId).delete();
+      await db.pending.filter((row) => row.roomId === fragment.roomId).delete();
+      await db.quarantine.filter((row) => row.roomId === fragment.roomId).delete();
+      await db.files.filter((row) => row.roomId === fragment.roomId).delete();
+      await db.snapshots.delete(fragment.roomId);
+      // A previous generation's rotation notice names a key nobody here holds.
+      const noticeKeys = await db.meta
+        .where("key")
+        .startsWith(`notice:${fragment.roomId}:`)
+        .primaryKeys();
+      for (const key of noticeKeys) await db.meta.delete(key);
+
+      await writeRoom(db, room);
+      await db.table("profiles").put({
+        id: fragment.roomId,
+        name: deps.profileName ?? "Shared shelf",
+        type: "personal",
+        avatarEmoji: "👤",
+        deletedAt: null,
+      });
+    },
+  );
 
   // `deviceId` is read for its side effect: it mints the local identity on
   // first join, so the first minted op has a device to attribute it to even if
@@ -394,10 +448,10 @@ export async function rejoinRoom(text: string, deps: RoomDeps): Promise<RejoinRe
 
 /** Anchor + every epoch already seen, one per epoch, sorted. */
 function mergeChain(
-  chain: readonly { epoch: number; members: RosterMember[]; sig: string }[] | undefined,
-  anchor: { epoch: number; members: RosterMember[]; sig: string },
-): Array<{ epoch: number; members: RosterMember[]; sig: string }> {
-  const byEpoch = new Map<number, { epoch: number; members: RosterMember[]; sig: string }>();
+  chain: readonly SignedEpoch[] | undefined,
+  anchor: SignedEpoch,
+): SignedEpoch[] {
+  const byEpoch = new Map<number, SignedEpoch>();
   for (const epoch of chain ?? []) byEpoch.set(epoch.epoch, epoch);
   byEpoch.set(anchor.epoch, anchor);
   return [...byEpoch.values()].sort((a, b) => a.epoch - b.epoch);
@@ -407,17 +461,35 @@ function mergeChain(
 
 export type AdmitResult =
   | { ok: true; op: ControlOp; room: Room }
-  | { ok: false; reason: "not-the-owner" | "already-a-member" | "unknown-room" };
+  | {
+      ok: false;
+      reason: "not-authorized" | "already-a-member" | "key-mismatch" | "unknown-room" | "stale";
+    };
+
+/** What a peer offers about itself: an id and the key it proved it holds. */
+export interface AdmitCandidate {
+  deviceId: string;
+  pub: string;
+  /** What the candidate calls itself, from its signed claim. Optional: a claim
+   *  may carry no name, and an unnamed device is a member like any other. */
+  name?: string;
+}
 
 /**
- * Add a device to the roster — OWNER ONLY, by minting epoch + 1.
+ * Add a device to the roster — OWNER OR MANAGER, by minting the next epoch.
  *
- * Called when this device authenticates contact from a peer it does not know.
- * The peer cannot do this for itself (that was the stopgap this replaces), so
- * the owner is the only path in. Being automatic on authenticated contact is
- * deliberate: possession of the room key is already the membership credential,
- * and revocation is key rotation (§6.7) — so adding a key-holder to the
- * bookkeeping changes no access, it only lets the ack rule wait for them.
+ * Called after the peer has answered a `roster-challenge` with a signed
+ * `roster-claim` (`sync.ts`), which is why the candidate arrives with a `pub`:
+ * the key is not a hint the wire supplied, it is a key the peer proved it holds
+ * with its own signature. Nothing here re-checks that proof — the caller did, at
+ * the moment the nonce was still live — but this refuses to SUBSTITUTE a key: an
+ * id already on the roster with a different `pub` is `key-mismatch`, never an
+ * update. Otherwise "admit" would be a key-directory write for anyone who got
+ * their frame in first.
+ *
+ * The new member gets the least authority that can read and write: `writer`, no
+ * recovery flag. Promoting to `manager`, granting `recovery`, or demoting is an
+ * owner-only epoch (`authorizeEpochChange`), deliberately not a parameter here.
  *
  * Returns the signed op so the caller can broadcast it; a peer that misses the
  * broadcast does not lose access, it just does not appear in anyone's roster
@@ -425,44 +497,246 @@ export type AdmitResult =
  */
 export async function admitDevice(
   roomId: string,
-  peerDeviceId: string,
+  candidate: AdmitCandidate,
   deps: RoomDeps,
 ): Promise<AdmitResult> {
   const { db, deviceId, keys, now } = await resolve(deps);
   const room = await readRoom(db, roomId);
   if (!room) return { ok: false, reason: "unknown-room" };
-  if (room.ownerPub !== keys.pub) return { ok: false, reason: "not-the-owner" };
-  if (room.roster.some((member) => member.deviceId === peerDeviceId)) {
-    return { ok: false, reason: "already-a-member" };
+  if (!canMintRoster(room, keys, deviceId)) return { ok: false, reason: "not-authorized" };
+  if (!isPublicKey(candidate.pub)) return { ok: false, reason: "key-mismatch" };
+  if (candidate.deviceId === deviceId) return { ok: false, reason: "already-a-member" };
+
+  const existing = room.roster.find((member) => member.deviceId === candidate.deviceId);
+  if (existing) {
+    return {
+      ok: false,
+      reason: existing.pub === candidate.pub ? "already-a-member" : "key-mismatch",
+    };
   }
-  if (peerDeviceId === deviceId) return { ok: false, reason: "already-a-member" };
 
-  const members = [...room.roster, { deviceId: peerDeviceId, role: "member" as const, addedAt: now }];
-  const epoch = await mintEpoch(room.roomId, deviceId, keys.priv, (room.rosterEpoch ?? 1) + 1, members);
-
-  await db.transaction("rw", db.meta, async () => {
-    const fresh = await readRoom(db, roomId);
-    if (!fresh) return;
-    if (fresh.roster.some((member) => member.deviceId === peerDeviceId)) return;
-    fresh.roster = epoch.members;
-    fresh.rosterEpoch = epoch.epoch;
-    fresh.rosterChain = [...(fresh.rosterChain ?? []), epoch].sort((a, b) => a.epoch - b.epoch);
-    await writeRoom(db, fresh);
-  });
+  const name = candidate.name === undefined ? null : normalizeDeviceName(candidate.name);
+  const op = await mintRosterEpoch(room, keys, deviceId, [
+    ...room.roster,
+    {
+      deviceId: candidate.deviceId,
+      pub: candidate.pub,
+      role: "writer",
+      addedAt: now,
+      ...(name === null ? {} : { name }),
+    },
+  ]);
+  // Applied through the same gate every peer will run, so a local admission
+  // cannot succeed where the broadcast would be refused: one path, one verdict.
+  const applied = await applyControlOp(db, roomId, op);
+  if (!applied.ok) return { ok: false, reason: applied.reason === "stale" ? "stale" : "not-authorized" };
 
   const updated = (await readRoom(db, roomId)) ?? room;
-  return {
-    ok: true,
-    room: updated,
-    op: {
-      kind: "roster-epoch",
-      roomId: room.roomId,
-      signer: deviceId,
-      epoch: epoch.epoch,
-      members: epoch.members,
-      sig: epoch.sig,
-    },
-  };
+  return { ok: true, op, room: updated };
+}
+
+// ─── Removal from the list, without a rotation ─────────────────────────────
+
+export interface RemoveMemberResult {
+  ok: true;
+  op: ControlOp;
+  room: Room;
+  /** Always false, and always present: a removal is a roster edit. Only the
+   *  owner's `revokeDevice` rotates the key, and it is the rotation — not the
+   *  list — that takes access away. The UI turns this flag into its sentence. */
+  rotated: false;
+}
+
+/**
+ * Take a device OFF THE LIST — owner or manager.
+ *
+ * This is not revocation, and the difference is the whole reason it is a
+ * separate function from `revokeDevice`:
+ *
+ *  - the target stops being counted by the ack rule and disappears from
+ *    "devices on this shelf";
+ *  - the room key is NOT rotated, so the target's copy keeps opening the room.
+ *
+ * A manager cannot rotate (only the owner can), so a manager can only ever do
+ * this. A removal presented as "access revoked" would be a lie the user acts on,
+ * which is why the result carries `rotated: false` rather than leaving the
+ * caller to infer it, and why the dialog's copy differs by who did it.
+ */
+export async function removeMember(
+  roomId: string,
+  targetDeviceId: string,
+  deps: RoomDeps,
+): Promise<RemoveMemberResult | { ok: false; reason: RoomReject }> {
+  const { db, deviceId, keys } = await resolve(deps);
+  const room = await readRoom(db, roomId);
+  if (!room) return { ok: false, reason: "unknown-room" };
+  const me = room.roster.find((member) => member.deviceId === deviceId);
+  if (me === undefined || !canMintRoster(room, keys, deviceId)) {
+    return { ok: false, reason: "not-authorized" };
+  }
+  if (targetDeviceId === deviceId) {
+    // Removing yourself is "leave", not "remove" — leaveRoom refuses it for an
+    // owner and tells a member what it kept.
+    return { ok: false, reason: me.role === "owner" ? "cannot-remove-the-owner" : "not-authorized" };
+  }
+  const target = room.roster.find((member) => member.deviceId === targetDeviceId);
+  if (!target) return { ok: false, reason: "not-a-member" };
+  if (me.role !== "owner" && (target.role === "owner" || target.role === "manager" || target.recovery === true)) {
+    return { ok: false, reason: "cannot-remove-the-manager" };
+  }
+
+  const op = await mintRosterEpoch(
+    room,
+    keys,
+    deviceId,
+    room.roster.filter((member) => member.deviceId !== targetDeviceId),
+  );
+  const applied = await applyControlOp(db, roomId, op);
+  if (!applied.ok) return { ok: false, reason: "not-authorized" };
+
+  const updated = (await readRoom(db, roomId)) ?? room;
+  return { ok: true, op, room: updated, rotated: false };
+}
+
+// ─── Roster edits: role and name (§5.10) ───────────────────────────────────
+
+export interface MemberEditResult {
+  ok: true;
+  /** The signed epoch to broadcast, exactly like `removeMember`'s. `null` when
+   *  the edit was stored locally only — a plain member naming itself cannot
+   *  sign an epoch, and pretending otherwise would be a lie in the reply. */
+  op: ControlOp | null;
+  room: Room;
+}
+
+/**
+ * Change one member's role, or its recovery flag.
+ *
+ * Two rules, and both are the owner's: an epoch is the only way to change the
+ * roster, so this is a signed statement like any other.
+ *
+ *  - **The owner row is not editable here.** Handing the shelf to another device
+ *    is succession, not a dropdown — `authorizeEpochChange` refuses it outright.
+ *  - **A manager may only flip writer ↔ reader.** Anything touching a manager,
+ *    the owner, or the recovery flag is refused before an epoch is minted, so a
+ *    manager cannot manufacture a peer it would then be unable to remove.
+ */
+export async function setMemberRole(
+  roomId: string,
+  targetDeviceId: string,
+  input: { role: Exclude<RosterMember["role"], "owner">; recovery?: boolean },
+  deps: RoomDeps,
+): Promise<MemberEditResult | { ok: false; reason: RoomReject }> {
+  const { db, deviceId, keys } = await resolve(deps);
+  const room = await readRoom(db, roomId);
+  if (!room) return { ok: false, reason: "unknown-room" };
+  const me = room.roster.find((member) => member.deviceId === deviceId);
+  if (me === undefined || !canMintRoster(room, keys, deviceId)) {
+    return { ok: false, reason: "not-authorized" };
+  }
+  const target = room.roster.find((member) => member.deviceId === targetDeviceId);
+  if (!target) return { ok: false, reason: "not-a-member" };
+  // The owner row first: "the owner cannot be demoted" is the true sentence even
+  // when the caller IS the owner, and it is the one the dialog shows.
+  if (target.role === "owner") return { ok: false, reason: "cannot-remove-the-owner" };
+  if (targetDeviceId === deviceId) return { ok: false, reason: "not-authorized" };
+  if (input.role === "manager" && me.role !== "owner") {
+    return { ok: false, reason: "not-authorized" };
+  }
+  if (me.role === "manager" && target.role === "manager") {
+    return { ok: false, reason: "cannot-remove-the-manager" };
+  }
+  if (me.role === "manager" && target.recovery === true) {
+    // The same rule as removal: a recovery device is an authority the owner
+    // handed out, and a manager editing it — even a role flip — is that
+    // authority leaking down a level.
+    return { ok: false, reason: "cannot-remove-the-manager" };
+  }
+  if (me.role === "manager" && input.recovery !== undefined && input.recovery !== (target.recovery === true)) {
+    // The recovery flag is an authority the owner hands out, not a setting.
+    return { ok: false, reason: "not-authorized" };
+  }
+
+  const members = room.roster.map((member) => {
+    if (member.deviceId !== targetDeviceId) return member;
+    const next: RosterMember = { ...member, role: input.role };
+    if (input.recovery === undefined) {
+      delete next.recovery;
+    } else if (input.recovery) {
+      next.recovery = true;
+    } else {
+      delete next.recovery;
+    }
+    return next;
+  });
+
+  let op: ControlOp;
+  try {
+    op = await mintRosterEpoch(room, keys, deviceId, members);
+  } catch {
+    // `mintRosterEpoch` throws rather than returning, because an unauthorized
+    // epoch is a bug — but a manager reaching past its delta rules is a USER
+    // action this screen offers, so it is converted to an honest refusal.
+    return { ok: false, reason: "not-authorized" };
+  }
+  const applied = await applyControlOp(db, roomId, op);
+  if (!applied.ok) return { ok: false, reason: "not-authorized" };
+  return { ok: true, op, room: (await readRoom(db, roomId)) ?? room };
+}
+
+/**
+ * Give one device a name.
+ *
+ * Self is always allowed — a device naming itself is a statement about itself,
+ * not about the room — and it also updates this device's own stored name, so
+ * the next shelf it creates starts from the same text. The owner may rename
+ * anyone; a manager may rename the same members it can remove. Those limits
+ * live in `authorizeEpochChange`, which refuses the epoch rather than letting
+ * this function's copy of the rules drift from the verifier's.
+ */
+export async function setMemberName(
+  roomId: string,
+  targetDeviceId: string,
+  value: unknown,
+  deps: RoomDeps,
+): Promise<MemberEditResult | { ok: false; reason: RoomReject }> {
+  const name = normalizeDeviceName(value);
+  if (name === null) return { ok: false, reason: "not-authorized" };
+  const { db, deviceId, keys } = await resolve(deps);
+  const room = await readRoom(db, roomId);
+  if (!room) return { ok: false, reason: "unknown-room" };
+  const target = room.roster.find((member) => member.deviceId === targetDeviceId);
+  if (!target) return { ok: false, reason: "not-a-member" };
+  if (target.name === name) return { ok: true, op: null, room };
+
+  // A device may always name itself, whether or not it can mint epochs at all.
+  const self = targetDeviceId === deviceId;
+  if (!self && !canMintRoster(room, keys, deviceId)) {
+    return { ok: false, reason: "not-authorized" };
+  }
+
+  const members = room.roster.map((member) =>
+    member.deviceId === targetDeviceId ? { ...member, name } : member,
+  );
+
+  if (self && !canMintRoster(room, keys, deviceId)) {
+    // A plain member cannot sign an epoch, so its own name reaches the room the
+    // next time the OWNER signs one (its claim carries it, and a rename by the
+    // owner is the other path). Storing it locally is still worth doing: it is
+    // what the next shelf it creates will call itself.
+    await setDeviceName(db, name);
+    return { ok: true, op: null, room };
+  }
+  let op: ControlOp;
+  try {
+    op = await mintRosterEpoch(room, keys, deviceId, members);
+  } catch {
+    return { ok: false, reason: "not-authorized" };
+  }
+  const applied = await applyControlOp(db, roomId, op);
+  if (!applied.ok) return { ok: false, reason: "not-authorized" };
+  if (self) await setDeviceName(db, name);
+  return { ok: true, op, room: (await readRoom(db, roomId)) ?? room };
 }
 
 // ─── Revoke → rotate → re-pair ─────────────────────────────────────────────
@@ -492,13 +766,18 @@ export async function revokeDevice(
   const { db, deviceId, keys, now, random } = await resolve(deps);
   const room = await readRoom(db, roomId);
   if (!room) return { ok: false, reason: "unknown-room" };
-  if (room.ownerPub !== keys.pub) return { ok: false, reason: "not-the-owner" };
+  if (!canMintControl(room, keys, deviceId)) return { ok: false, reason: "not-the-owner" };
   if (targetDeviceId === deviceId) return { ok: false, reason: "cannot-remove-the-owner" };
   const target = room.roster.find((member) => member.deviceId === targetDeviceId);
   if (!target) return { ok: false, reason: "not-a-member" };
 
   const survivors = room.roster.filter((member) => member.deviceId !== targetDeviceId);
-  const epoch = await mintEpoch(room.roomId, deviceId, keys.priv, (room.rosterEpoch ?? 1) + 1, survivors);
+  const epoch = await mintEpoch(
+    room.roomId,
+    { deviceId, pub: keys.pub, priv: keys.priv },
+    (room.rosterEpoch ?? 1) + 1,
+    survivors,
+  );
   const notice = await mintRotateKey(room, keys, deviceId, room.keyGen + 1);
 
   // A rotation that mints the SAME key is not a rotation, and the revocation it

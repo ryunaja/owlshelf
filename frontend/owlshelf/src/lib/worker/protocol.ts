@@ -29,7 +29,7 @@
  *
  * `blob-demand` (tab→worker) and `blob-arrived` (worker→tab). §6.6 says blobs
  * are fetched by `blob-request` but never says who decides to send one; the tab
- * is the only thing that knows a render failed. `owlshelf-code-vs-plan.md` §4
+ * is the only thing that knows a render failed. `docs/archive/owlshelf-code-vs-plan.md` §4
  * records this as a plan gap, so it is an addition to the plan, not a
  * divergence from it.
  *
@@ -47,10 +47,11 @@
  */
 
 import type { Command, CommandAck, MoveResult } from "../cmd";
-import type { SyncStatus } from "../sync";
+import type { SyncNotice, SyncStatus } from "../sync";
 import type { Profile } from "../../types/item";
+import type { RosterRole } from "../stores";
 import type { RoomBackup } from "../backupExport";
-import type { ImportBackupResult } from "../backupImport";
+import type { ImportBackupResult, RestoreBackupResult } from "../backupImport";
 
 /** A selection move: one command per item, reported per item (Gate E). */
 export interface MoveManyRequest {
@@ -114,6 +115,17 @@ export type PairingReply =
        *  until it re-pairs — the share screen says so instead of implying a
        *  delivery that did not happen. */
       notified?: boolean;
+      /**
+       * Whether the room key was rotated by this call.
+       *
+       * `true`  — the owner removed the device AND re-keyed: its copy of the key
+       *           no longer opens the room.
+       * `false` — a manager removed it from the LIST only. Its key still works,
+       *           and only the owner can change that. The dialog must say so;
+       *           the two cases are one boolean apart and worlds apart in what
+       *           the user is being told.
+       */
+      rotated?: boolean;
     }
   | { ok: false; reason: string };
 
@@ -147,7 +159,7 @@ export interface RoomInfo {
    * owner private key is gone — so no admit, no revoke, no rotation, no rehome,
    * and the ghost owner can never be removed, because only that missing key
    * could sign the epoch that removes it
-   * (`owlshelf-ownership-succession.md` §4.7).
+   * (`docs/archive/owlshelf-ownership-succession.md` §4.7).
    *
    * Computed from three LOCAL facts, no protocol: `room.createdBy` is set and is
    * not this device (a joined room never sets it), this device is not on the
@@ -157,6 +169,22 @@ export interface RoomInfo {
    */
   orphaned: boolean;
   isOwner: boolean;
+  /** This device's role on the roster, or `null` when it is not on it (a
+   *  joiner waiting to be admitted, or a room with no signed roster yet). */
+  role: RosterRole | null;
+  /** Owner or manager: may add a device and take one off the list. NOT the same
+   *  as `isOwner` — a manager can manage the list but cannot rotate the key. */
+  canManage: boolean;
+  /**
+   * Owner or a named recovery device: may sign the `reset` that an in-room
+   * restore writes (§5.7, step 7a). A manager may do neither, deliberately —
+   * rolling a shelf back to an old backup is the one action that can silently
+   * discard everyone else's work, and it belongs to the shelf's owner.
+   *
+   * DATA, like `canManage`: it decides whether the dialog offers the button.
+   * `restoreBackup` re-checks before signing.
+   */
+  mayRestore: boolean;
   keyGen: number;
   /** Set by a signed `rotate-key` notice: the room moved on without us. */
   rotationPending: number | null;
@@ -216,6 +244,17 @@ export type WorkerRequest =
   | { id: number; kind: "pairing-adopt"; text: string }
   /** Owner-only: roster-epoch + 1, then rotate the key. */
   | { id: number; kind: "pairing-revoke"; roomId: string; deviceId: string }
+  /** Change one device's role or recovery flag — a signed epoch (§5.10). */
+  | {
+      id: number;
+      kind: "pairing-role";
+      roomId: string;
+      deviceId: string;
+      role: "manager" | "writer" | "reader";
+      recovery?: boolean;
+    }
+  /** Name a device. `deviceId === self` renames this device. */
+  | { id: number; kind: "pairing-rename"; roomId: string; deviceId: string; name: string }
   /** Purge this device's copy and keep the signed statement (§15.17). */
   | { id: number; kind: "pairing-leave"; roomId: string }
   /** Consent (or not) to a staged relay move — §6.7's trust prompt. Accepting
@@ -246,6 +285,15 @@ export type WorkerRequest =
   | { id: number; kind: "backup-export"; roomId: string; password: string }
   /** Load an archive as a NEW shelf (the re-root path). WRITES, always. */
   | { id: number; kind: "backup-import"; bytes: Uint8Array; password: string; name?: string }
+  /**
+   * Restore an archive INTO a shelf this device already holds.
+   *
+   * The other half of the load path, and not the same operation: a load re-roots
+   * (fresh room, fresh key, this device its owner), a restore re-materialises the
+   * archive's rows inside an EXISTING room behind an owner-signed `reset`. That
+   * signature needs the room key, so this cannot run in a tab (§5.5).
+   */
+  | { id: number; kind: "backup-restore"; roomId: string; bytes: Uint8Array; password: string }
   // ── Dev-only (Gate G instrumentation) ────────────────────────────────────
   | { id: number; kind: "dev-op"; roomId: string; op: DevOp; hash?: string }
   | { id: number; kind: "dev-state"; roomId: string }
@@ -279,6 +327,10 @@ export type WorkerEvent =
       roomId: string;
       status: SyncStatus;
       lastClose: { code: number; reason: string } | null;
+      /** Why `attention`, when the engine knows: a rotation the user must
+       *  re-pair for, or history no connected device can supply. `null` for
+       *  every other status, and for an `attention` with no single cause. */
+      notice: SyncNotice | null;
     };
 
 export type WorkerMessage = WorkerReply | WorkerEvent;
@@ -300,6 +352,17 @@ export type BackupExportReply = Omit<RoomBackup, "manifest">;
 /** What a load tells the caller. `roomId` is the NEW room, never the archive's. */
 export type BackupImportReply = ImportBackupResult;
 
+/**
+ * What a restore tells the caller.
+ *
+ * `op` is dropped: the signed `reset` is broadcast by the worker that authored
+ * it, because broadcasting is the engine's job and a tab that re-sent it would
+ * be a second author of one op. `notified` says whether a peer was reachable —
+ * it is honest about "restored here, nobody else has heard yet", which the
+ * dialog shows rather than the shelf silently looking converged.
+ */
+export type BackupRestoreReply = Omit<RestoreBackupResult, "op"> & { notified: boolean };
+
 /** The reply value types, so callers do not cast. */
 export interface ReplyValues {
   cmd: CommandAck;
@@ -312,6 +375,8 @@ export interface ReplyValues {
   "pairing-join": PairingReply;
   "pairing-adopt": PairingReply;
   "pairing-revoke": PairingReply;
+  "pairing-role": PairingReply;
+  "pairing-rename": PairingReply;
   "pairing-leave": null;
   "pairing-rehome": null;
   "room-info": RoomInfo;
@@ -319,6 +384,7 @@ export interface ReplyValues {
   "blob-demand": boolean;
   "backup-export": BackupExportReply;
   "backup-import": BackupImportReply;
+  "backup-restore": BackupRestoreReply;
   "dev-op": unknown;
   "dev-state": DevState;
   "dev-export-room": string | null;

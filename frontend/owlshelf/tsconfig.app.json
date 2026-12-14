@@ -2,7 +2,14 @@
   "compilerOptions": {
     "tsBuildInfoFile": "./node_modules/.tmp/tsconfig.app.tsbuildinfo",
     "target": "es2023",
-    "lib": ["ES2023", "DOM"],
+    /* `DOM.Iterable` is separate on purpose: `URLSearchParams.keys()` (pairing.ts)
+       is declared there, and a compiler that keeps the two libs apart reports it
+       as missing. Explicit `strict` is the other half: TypeScript 6 enables it by
+       default, so leaving it implicit made every TS 5.x checker (editors bundle
+       their own) type the app NON-strictly — false "property does not exist"
+       errors on discriminated unions that narrow correctly. */
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "strict": true,
     "module": "esnext",
     "types": ["vite/client"],
     "skipLibCheck": true,

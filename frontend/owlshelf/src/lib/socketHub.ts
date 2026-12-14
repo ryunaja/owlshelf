@@ -44,6 +44,8 @@ import type { SocketFactory, SocketLike } from "./sync";
 /** The subset of a wire frame the hub must understand to route it. */
 interface Frame {
   type?: unknown;
+  /** Only a `hello` carries one; a `join` inherits the connection's. */
+  connId?: unknown;
   roomId?: unknown;
   hash?: unknown;
   keyGen?: unknown;
@@ -77,6 +79,16 @@ class RoomAdapter implements SocketLike {
   roomId: string | null = null;
   roomHash: string | null = null;
   keyGen = 0;
+  /**
+   * The connection id the relay lists this room under (`SocketLike.connId`).
+   *
+   * The wire's FIRST room is admitted by its own hello, so this is that
+   * hello's `connId`. Every later room joins that same connection and never
+   * sends an identity of its own — the relay's presence names the connection,
+   * so an engine that used its own minted id would be a stranger to its own
+   * room.
+   */
+  connId: string | null = null;
   /** True once the relay has admitted this room (wire hello, or `joined`). */
   joined = false;
   /** Frames written before the room was joined, in order. */
@@ -105,6 +117,10 @@ class RoomAdapter implements SocketLike {
       this.roomHash = str(frame.hash);
       this.keyGen = typeof frame.keyGen === "number" ? frame.keyGen : 0;
       this.helloText = data;
+      // Provisional: if this hello opens the wire, this IS the connection's id.
+      // If the room joins an existing wire instead, `attach` replaces it with
+      // the wire's, because the relay never sees this hello.
+      this.connId = str(frame.connId) ?? this.connId;
       this.hub.attach(this);
       return;
     }
@@ -212,6 +228,9 @@ export function createSocketHub(options: SocketHubOptions = {}): SocketHub {
 
   function sendJoin(wire: Wire, adapter: RoomAdapter): void {
     if (!wire.open || adapter.closed || adapter.joined || adapter.helloText === null) return;
+    // A `join` carries no connId: the room is adopted under the CONNECTION the
+    // hello already established, so that is the id presence will report.
+    adapter.connId = wire.primary?.connId ?? adapter.connId;
     wire.socket.send(
       JSON.stringify({
         v: 1,

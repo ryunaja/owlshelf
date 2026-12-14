@@ -5,7 +5,7 @@
  * `backend/tests/` drives the relay against a fake client. **Nothing tested
  * them against each other**, so the wire was verified twice, independently,
  * against two readings of §15.4 — which is exactly how the divergences in
- * `owlshelf-code-vs-plan.md` §1 went unnoticed.
+ * `docs/archive/owlshelf-code-vs-plan.md` §1 went unnoticed.
  *
  * This suite closes that: `backend/main.py` runs as a child process on a free
  * port, and the shipped `SyncEngine` dials it over `ws` with a real `Origin`
@@ -17,10 +17,15 @@
 
 import { WebSocket } from "ws";
 import { SyncEngine } from "../../src/lib/sync.ts";
+import { exportRoomBackup } from "../../src/lib/backupExport.ts";
+import { importBackup } from "../../src/lib/backupImport.ts";
 import { executeCommand } from "../../src/lib/cmd.ts";
+import { mintJoinFragment } from "../../src/lib/pairing.ts";
 import { readRoom } from "../../src/lib/roomMeta.ts";
+import { createRoom, joinRoom } from "../../src/lib/rooms.ts";
+import { assertConsistent } from "../../src/lib/roster.ts";
 import { createWorkerHost } from "../../src/lib/worker/host.ts";
-import { assert, assertEqual } from "../lib/assert.mjs";
+import { assert, assertDeepEqual, assertEqual } from "../lib/assert.mjs";
 import { disposeDb, freshDb } from "../lib/db.mjs";
 import {
   DEVICE_A,
@@ -29,6 +34,7 @@ import {
   ROOM_B,
   ROOM_KEY,
   ROOM_KEY_B,
+  pubFor,
   seedRoom,
 } from "../lib/fixtures.mjs";
 import { TEST_ORIGIN, startRelay } from "../integration/relay.mjs";
@@ -48,8 +54,8 @@ async function waitFor(predicate, message, timeoutMs = 8_000) {
 }
 
 const ROSTER = [
-  { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-  { deviceId: DEVICE_B, role: "member", addedAt: 0 },
+  { deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 },
+  { deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "writer", addedAt: 0 },
 ];
 
 /** A device: its own database, its own engine, the real relay. */
@@ -401,6 +407,121 @@ export default {
         } finally {
           await dispose(a);
           await dispose(b);
+        }
+      },
+    },
+
+    {
+      /**
+       * The reported failure, on the REAL wire: export a shelf, load it as a new
+       * one, invite a third device, and see whether the baseline rows reach it.
+       * The in-memory twin is `importJoin.test.mjs`; this one also proves the
+       * relay admits the imported room's hash at its own generation.
+       */
+      name: "a joined device pulls a shelf that was LOADED from a backup",
+      async run() {
+        const src = await freshDb();
+        const dst = await freshDb();
+        const third = await freshDb();
+        const factory = relaySocketFactory(TEST_ORIGIN);
+        let restorer = null;
+        let joiner = null;
+        try {
+          const { room } = await createRoom(
+            { relayUrl: null, name: "Loaded shelf", type: "personal", avatarEmoji: "📚" },
+            { db: src, getDeviceId: async () => "load-src" },
+          );
+          const location = await executeCommand(
+            src,
+            {
+              cmdId: "load-loc",
+              roomId: room.roomId,
+              kind: "putLocation",
+              location: { name: "Shelf A", icon: "📦", description: "" },
+            },
+            { deviceId: "load-src", now: () => Date.now() },
+          );
+          await executeCommand(
+            src,
+            {
+              cmdId: "load-item",
+              roomId: room.roomId,
+              kind: "putItem",
+              locationId: location.rowId,
+              item: {
+                name: "The Hobbit",
+                subtitle: "",
+                description: "",
+                stock: 1,
+                tags: [],
+                category: "Books",
+                itemType: "book",
+                condition: 3,
+              },
+            },
+            { deviceId: "load-src", now: () => Date.now() },
+          );
+
+          const backup = await exportRoomBackup(src, room.roomId, "correct horse battery staple", {
+            iterations: 1_000,
+            now: Date.now(),
+          });
+          const imported = await importBackup(
+            { bytes: backup.bytes, password: "correct horse battery staple", relayUrl: relay.url },
+            { db: dst, getDeviceId: async () => "load-dst" },
+          );
+          const importedRoom = await readRoom(dst, imported.roomId);
+          assert(importedRoom, "the loaded room exists");
+          const minted = mintJoinFragment(importedRoom);
+          assert(minted.ok, `the loaded shelf must be pairable: ${minted.reason ?? ""}`);
+          const joined = await joinRoom(minted.fragment, {
+            db: third,
+            getDeviceId: async () => "load-join",
+          });
+          assert(joined.ok, `the third device joined: ${joined.reason ?? ""}`);
+
+          restorer = new SyncEngine({
+            db: dst,
+            roomId: imported.roomId,
+            deviceId: "load-dst",
+            socketFactory: factory,
+            drainInterval: 50,
+          });
+          joiner = new SyncEngine({
+            db: third,
+            roomId: imported.roomId,
+            deviceId: "load-join",
+            socketFactory: factory,
+            drainInterval: 50,
+          });
+          await restorer.start();
+          await settle(300);
+          await joiner.start();
+
+          await waitFor(
+            async () =>
+              (await third.items.where("profileId").equals(imported.roomId).count()) === 1,
+            "the joiner pulled the imported item",
+            12_000,
+          );
+          const items = await third.items.where("profileId").equals(imported.roomId).toArray();
+          assertEqual(items[0].name, "The Hobbit", "with its fields");
+
+          await waitFor(async () => {
+            const roster = (await readRoom(third, imported.roomId))?.roster ?? [];
+            return roster.length === 2;
+          }, "the joiner was admitted", 8_000);
+          assertDeepEqual(
+            assertConsistent(await readRoom(third, imported.roomId)),
+            [],
+            "the joiner's chain is consistent",
+          );
+        } finally {
+          restorer?.stop();
+          joiner?.stop();
+          await disposeDb(src);
+          await disposeDb(dst);
+          await disposeDb(third);
         }
       },
     },

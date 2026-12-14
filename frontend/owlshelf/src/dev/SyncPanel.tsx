@@ -198,7 +198,7 @@ export function SyncPanel() {
         <div style={label}>relay url</div>
         <input
           value={snap.relayUrl}
-          placeholder={DEFAULT_RELAY_URL}
+          placeholder={DEFAULT_RELAY_URL ?? "no default relay in this build"}
           onChange={(e) => void syncStore.setRelayUrl(e.target.value)}
           style={{ ...input, marginBottom: 6 }}
         />
@@ -227,6 +227,13 @@ export function SyncPanel() {
       {/* ── Share (dev only) ───────────────────────────────────────────── */}
       <div style={{ borderTop: "1px solid #1f2937", paddingTop: 8, marginBottom: 10 }}>
         <div style={label}>share this room (dev only)</div>
+        {/* An import cannot carry what this payload does not have: no owner key,
+            no roster anchor. The room still syncs, but it cannot be shared
+            back, re-paired or rotated from here — the real join is the QR. */}
+        <div style={{ ...label, opacity: 0.7, marginBottom: 4, textTransform: "none" }}>
+          imported rooms have no owner key: they sync, but cannot be re-shared
+          or re-paired. Use the pairing QR for a real join.
+        </div>
         <div style={{ display: "flex", gap: 6, marginBottom: 6 }}>
           <button
             onClick={() => {

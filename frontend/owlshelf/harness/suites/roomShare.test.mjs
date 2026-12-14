@@ -23,7 +23,7 @@ import { readRoom } from "../../src/lib/roomMeta.ts";
 import { CommandError } from "../../src/lib/cmd.ts";
 import { assert, assertDeepEqual, assertEqual } from "../lib/assert.mjs";
 import { withDb } from "../lib/db.mjs";
-import { DEVICE_A, DEVICE_B, ROOM_A, ROOM_B, ROOM_KEY, seedRoom } from "../lib/fixtures.mjs";
+import { DEVICE_A, DEVICE_B, ROOM_A, ROOM_B, ROOM_KEY, pubFor, seedRoom } from "../lib/fixtures.mjs";
 
 const RELAY = "ws://relay.test/ws";
 
@@ -35,7 +35,7 @@ function payload(overrides = {}) {
     relayUrl: RELAY,
     keyGen: 1,
     roomKey: ROOM_KEY,
-    roster: [{ deviceId: DEVICE_B, role: "owner", addedAt: 0 }],
+    roster: [{ deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "owner", addedAt: 0 }],
     profile: { name: "Shared", type: "personal", avatarEmoji: "👤" },
     ...overrides,
   };
@@ -79,7 +79,7 @@ export default {
           assertEqual(parsed.relayUrl, RELAY, "relay URL");
           assertEqual(parsed.keyGen, 3, "the CURRENT generation travels with the key");
           assertEqual(parsed.roomKey, ROOM_KEY, "the key");
-          assertDeepEqual(parsed.roster, [{ deviceId: DEVICE_A, role: "owner", addedAt: 0 }], "roster");
+          assertDeepEqual(parsed.roster, [{ deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 }], "roster");
           assertDeepEqual(
             parsed.profile,
             { name: "Shelf", type: "business", avatarEmoji: "📚" },
@@ -153,11 +153,14 @@ export default {
           const room = await readRoom(db, ROOM_A);
           const mine = room.roster.find((m) => m.deviceId === DEVICE_A);
           assert(mine, "this device is on the roster");
-          assertEqual(mine.role, "member", "as a member, not the owner");
+          assertEqual(mine.role, "writer", "as a writer, not the owner");
           assert(
             room.roster.some((m) => m.deviceId === DEVICE_B),
             "the exporter is still there",
           );
+          // Roster v2 (§5.10): a member has a key, and this path mints one for
+          // the importing device rather than copying a role with no identity.
+          assertEqual(typeof mine.pub, "string", "this device brought its own key");
         });
       },
     },
@@ -237,7 +240,7 @@ export default {
             assertEqual(room.keyGen, 2, "same generation, so the relay accepts them");
             assertEqual(room.relayUrl, RELAY, "same relay");
             assert(
-              room.roster.some((m) => m.deviceId === DEVICE_B && m.role === "member"),
+              room.roster.some((m) => m.deviceId === DEVICE_B && m.role === "writer"),
               "the joiner is on the roster",
             );
           });

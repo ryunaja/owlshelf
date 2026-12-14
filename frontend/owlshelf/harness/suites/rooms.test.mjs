@@ -38,7 +38,7 @@ import {
 } from "../../src/lib/rooms.ts";
 import { assert, assertDeepEqual, assertEqual, assertRejects } from "../lib/assert.mjs";
 import { disposeDb, freshDb, withDb } from "../lib/db.mjs";
-import { DEVICE_A, DEVICE_B, ROOM_A, ROOM_KEY, makeRoom, seedRoom } from "../lib/fixtures.mjs";
+import { DEVICE_A, DEVICE_B, ROOM_A, ROOM_KEY, makeRoom, pubFor, seedRoom } from "../lib/fixtures.mjs";
 
 const WALL = 1_700_000_000_000;
 const RELAY = "ws://relay.test/ws";
@@ -84,9 +84,12 @@ async function joinedRoom(ownerDb, joinerDb) {
 /** A room record pinned to this db's key, for tests that start from a fixture. */
 async function anchoredRoom(db, overrides = {}) {
   const keys = await getDeviceKeys(db);
-  const anchor = await mintEpoch("room-a", DEVICE_A, keys.priv, 1, [
-    { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-  ]);
+  const anchor = await mintEpoch(
+    "room-a",
+    { deviceId: DEVICE_A, pub: keys.pub, priv: keys.priv },
+    1,
+    [{ deviceId: DEVICE_A, pub: keys.pub, role: "owner", addedAt: 0 }],
+  );
   return makeRoom({
     ownerPub: keys.pub,
     rosterAnchor: anchor,
@@ -148,8 +151,8 @@ export default {
     {
       name: "the control signature input ignores member order but not content",
       async run() {
-        const a = { deviceId: "dev-a", role: "owner", addedAt: 1 };
-        const b = { deviceId: "dev-b", role: "member", addedAt: 2 };
+        const a = { deviceId: "dev-a", pub: pubFor("dev-a"), role: "owner", addedAt: 1 };
+        const b = { deviceId: "dev-b", pub: pubFor("dev-b"), role: "writer", addedAt: 2 };
         const base = { epoch: 2, members: [a, b] };
         const forward = controlSignatureInput("roster-epoch", "room-1", "dev-a", base);
         const reverse = controlSignatureInput("roster-epoch", "room-1", "dev-a", {
@@ -182,7 +185,7 @@ export default {
         const rehome = controlSignatureInput("rehome", "r", "d", { relayUrl: RELAY });
         const roster = controlSignatureInput("roster-epoch", "r", "d", {
           epoch: 2,
-          members: [{ deviceId: "d", role: "owner", addedAt: 0 }],
+          members: [{ deviceId: "d", pub: pubFor("d"), role: "owner", addedAt: 0 }],
         });
         const seen = new Set([rotate.join(","), rehome.join(","), roster.join(",")]);
         assertEqual(seen.size, 3, "three distinct encodings");
@@ -204,9 +207,12 @@ export default {
       async run() {
         await withDb(async (db) => {
           const keys = await getDeviceKeys(db);
-          const epoch = await mintEpoch("room-1", DEVICE_A, keys.priv, 1, [
-            { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-          ]);
+          const epoch = await mintEpoch(
+            "room-1",
+            { deviceId: DEVICE_A, pub: keys.pub, priv: keys.priv },
+            1,
+            [{ deviceId: DEVICE_A, pub: keys.pub, role: "owner", addedAt: 0 }],
+          );
           assertEqual(await verifyEpoch("room-1", keys.pub, DEVICE_A, epoch), null, "verifies");
           assertEqual(
             await verifyEpoch("room-1", keys.pub, DEVICE_B, epoch),
@@ -225,12 +231,16 @@ export default {
       name: "a forged epoch fails its signature and changes nothing",
       async run() {
         await withDb(async (db) => {
+          const keys = await getDeviceKeys(db);
           const room = await anchoredRoom(db);
+          // The owner row carries the REAL pinned key, so the only fault in this
+          // epoch is its signature.
           const forged = {
             epoch: 2,
+            signer: DEVICE_A,
             members: [
-              { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-              { deviceId: DEVICE_B, role: "member", addedAt: 0 },
+              { deviceId: DEVICE_A, pub: keys.pub, role: "owner", addedAt: 0 },
+              { deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "writer", addedAt: 0 },
             ],
             sig: "AAAA",
           };
@@ -239,6 +249,20 @@ export default {
           assertEqual(result.reason, "bad-sig", "for a bad signature");
           assertEqual(room.rosterEpoch, 1, "the epoch did not move");
           assertEqual(room.roster.length, 1, "and neither did the roster");
+
+          // Moving the OWNER's key is refused before the signature is even
+          // tried: the room is pinned to one key, and an epoch that swaps it is
+          // an ownership transfer however well it is signed (roster v2 §5.10).
+          const moved = {
+            ...forged,
+            members: [{ deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 }],
+          };
+          assertEqual(
+            (await applyEpoch(room, moved)).reason,
+            "owner-key-mismatch",
+            "a different key in the owner row is its own refusal",
+          );
+          assertEqual(room.rosterEpoch, 1, "and still nothing moved");
         });
       },
     },
@@ -249,9 +273,12 @@ export default {
           const keys = await getDeviceKeys(db);
           const room = await anchoredRoom(db);
           // Signed by the real owner key, but claiming a DIFFERENT owner id.
-          const swapped = await mintEpoch("room-a", DEVICE_B, keys.priv, 2, [
-            { deviceId: DEVICE_B, role: "owner", addedAt: 0 },
-          ]);
+          const swapped = await mintEpoch(
+            "room-a",
+            { deviceId: DEVICE_B, pub: keys.pub, priv: keys.priv },
+            2,
+            [{ deviceId: DEVICE_B, pub: keys.pub, role: "owner", addedAt: 0 }],
+          );
           const result = await applyEpoch(room, swapped);
           assertEqual(result.ok, false, "refused");
           assertEqual(result.reason, "owner-changed", "because the owner id moved");
@@ -267,15 +294,15 @@ export default {
           const twoOwners = {
             epoch: 2,
             members: [
-              { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-              { deviceId: DEVICE_B, role: "owner", addedAt: 0 },
+              { deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 },
+              { deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "owner", addedAt: 0 },
             ],
             sig: "AAAA",
           };
           assertEqual((await applyEpoch(room, twoOwners)).reason, "no-owner", "two owners is not one");
           const noOwner = {
             epoch: 2,
-            members: [{ deviceId: DEVICE_B, role: "member", addedAt: 0 }],
+            members: [{ deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "writer", addedAt: 0 }],
             sig: "AAAA",
           };
           assertEqual((await applyEpoch(room, noOwner)).reason, "no-owner", "and neither is zero");
@@ -291,10 +318,15 @@ export default {
           const room = await anchoredRoom(db);
           const anchor = room.rosterAnchor;
 
-          const two = await mintEpoch("room-a", DEVICE_A, keys.priv, 2, [
-            { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-            { deviceId: DEVICE_B, role: "member", addedAt: 1 },
-          ]);
+          const two = await mintEpoch(
+            "room-a",
+            { deviceId: DEVICE_A, pub: keys.pub, priv: keys.priv },
+            2,
+            [
+              { deviceId: DEVICE_A, pub: keys.pub, role: "owner", addedAt: 0 },
+              { deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "writer", addedAt: 1 },
+            ],
+          );
           const adopted = await applyEpoch(room, two);
           assertEqual(adopted.ok, true, "epoch 2 adopted");
           assertEqual(room.rosterEpoch, 2, "the epoch moved");
@@ -315,10 +347,15 @@ export default {
         await withDb(async (db) => {
           const keys = await getDeviceKeys(db);
           const room = await anchoredRoom(db);
-          const five = await mintEpoch("room-a", DEVICE_A, keys.priv, 5, [
-            { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-            { deviceId: "dev-e", role: "member", addedAt: 4 },
-          ]);
+          const five = await mintEpoch(
+            "room-a",
+            { deviceId: DEVICE_A, pub: keys.pub, priv: keys.priv },
+            5,
+            [
+              { deviceId: DEVICE_A, pub: keys.pub, role: "owner", addedAt: 0 },
+              { deviceId: "dev-e", pub: pubFor("dev-e"), role: "writer", addedAt: 4 },
+            ],
+          );
           assertEqual((await applyEpoch(room, five)).ok, true, "epoch 5 without 2..4");
           assertEqual(room.rosterEpoch, 5, "the head is 5");
           assertDeepEqual(assertConsistent(room), [], "and it is consistent");
@@ -331,8 +368,8 @@ export default {
         await withDb(async (db) => {
           const room = await anchoredRoom(db, {
             roster: [
-              { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-              { deviceId: "squatter", role: "member", addedAt: 0 },
+              { deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 },
+              { deviceId: "squatter", pub: pubFor("squatter"), role: "writer", addedAt: 0 },
             ],
           });
           const problems = assertConsistent(room);
@@ -451,8 +488,8 @@ export default {
               withAnchor({
                 epoch: 1,
                 members: [
-                  { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-                  { deviceId: DEVICE_B, role: "owner", addedAt: 0 },
+                  { deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 },
+                  { deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "owner", addedAt: 0 },
                 ],
                 sig: "AAAA",
               }),
@@ -465,8 +502,8 @@ export default {
               withAnchor({
                 epoch: 1,
                 members: [
-                  { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-                  { deviceId: DEVICE_A, role: "member", addedAt: 0 },
+                  { deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 },
+                  { deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "writer", addedAt: 0 },
                 ],
                 sig: "AAAA",
               }),
@@ -478,7 +515,7 @@ export default {
             parseJoinFragment(
               withAnchor({
                 epoch: 2,
-                members: [{ deviceId: DEVICE_A, role: "owner", addedAt: 0 }],
+                members: [{ deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 }],
                 sig: "AAAA",
               }),
             ).reason,
@@ -492,7 +529,7 @@ export default {
     {
       name: "readControlOp admits the three kinds and refuses everything else",
       async run() {
-        const members = [{ deviceId: DEVICE_A, role: "owner", addedAt: 0 }];
+        const members = [{ deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 }];
         assert(
           readControlOp({ kind: "roster-epoch", roomId: "r", signer: "s", epoch: 2, members, sig: "x" }),
           "roster-epoch",
@@ -515,8 +552,8 @@ export default {
             signer: "s",
             epoch: 2,
             members: [
-              { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-              { deviceId: DEVICE_B, role: "owner", addedAt: 0 },
+              { deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 },
+              { deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "owner", addedAt: 0 },
             ],
             sig: "x",
           },
@@ -534,7 +571,7 @@ export default {
 
           const good = await mintRosterEpoch(room, keys, DEVICE_A, [
             ...room.roster,
-            { deviceId: DEVICE_B, role: "member", addedAt: WALL },
+            { deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "writer", addedAt: WALL },
           ]);
           assertEqual(good.epoch, 2, "epoch 2");
           assertEqual((await applyControlOp(db, room.roomId, good)).ok, true, "applied");
@@ -560,7 +597,7 @@ export default {
           const keys = await getDeviceKeys(db);
           const op = await mintRosterEpoch(room, keys, DEVICE_A, [
             ...room.roster,
-            { deviceId: DEVICE_B, role: "member", addedAt: WALL },
+            { deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "writer", addedAt: WALL },
           ]);
           assertEqual((await applyControlOp(db, ROOM_A, op)).reason, "wrong-room", "cannot cross rooms");
           assertEqual((await readRoom(db, room.roomId)).rosterEpoch, 1, "and nothing moved");
@@ -694,6 +731,71 @@ export default {
       },
     },
     {
+      // #5 (audit 2026-12-14): a join is a FRESH incarnation of the room id, and
+      // the emptiness check only proves the ROW tables are empty. Anything an
+      // earlier incarnation left in the derived stores — an outbox entry, a
+      // quarantine slot, a blob, a snapshot, an old rotation notice — can never
+      // be explained by the new log, and the cursors start from zero.
+      name: "a re-join purges derived state left by the previous incarnation",
+      async run() {
+        const ownerDb = await freshDb();
+        const joinerDb = await freshDb();
+        try {
+          const { fragment, joinerRoom } = await joinedRoom(ownerDb, joinerDb);
+          const roomId = joinerRoom.roomId;
+
+          // Junk from "before": every store a stale room id could have populated.
+          await joinerDb.outbox.put({
+            opId: "stale-op",
+            roomId,
+            deviceId: DEVICE_B,
+            authorSeq: 9,
+            state: "pending",
+            attempts: 0,
+            createdAt: WALL,
+          });
+          await joinerDb.pending.put({ roomId, deviceId: DEVICE_B, authorSeq: 9 });
+          await joinerDb.quarantine.put({
+            roomId,
+            deviceId: DEVICE_B,
+            authorSeq: 9,
+            opId: "stale-op",
+            reason: "bad-type",
+            receivedAt: WALL,
+          });
+          await joinerDb.files.put({
+            roomId,
+            hash: "stale-hash",
+            bytes: new Uint8Array([1]),
+            size: 1,
+            contentType: "image/webp",
+            createdAt: WALL,
+          });
+          await joinerDb.snapshots.put({ roomId, createdAt: WALL });
+          await joinerDb.meta.put({ key: `notice:${roomId}:1`, roomKey: "old" });
+
+          // The room has no ops/items/locations, so the re-join is allowed.
+          const again = await joinRoom(fragment, deps(joinerDb, DEVICE_B));
+          assertEqual(again.ok, true, "an empty re-join is allowed");
+
+          assertEqual(await joinerDb.outbox.count(), 0, "no stale outbox entry");
+          assertEqual(await joinerDb.pending.count(), 0, "no stale pending slot");
+          assertEqual(await joinerDb.quarantine.count(), 0, "no stale quarantine slot");
+          assertEqual(await joinerDb.files.count(), 0, "no stale blob");
+          assertEqual(await joinerDb.snapshots.count(), 0, "no stale snapshot");
+          assertEqual(
+            await joinerDb.meta.get(`notice:${roomId}:1`),
+            undefined,
+            "no stale rotation notice",
+          );
+          assert((await readRoom(joinerDb, roomId)) !== undefined, "the room itself is still there");
+        } finally {
+          await disposeDb(ownerDb);
+          await disposeDb(joinerDb);
+        }
+      },
+    },
+    {
       name: "a data-carrying re-join is refused, but a second room still joins",
       async run() {
         const ownerDb = await freshDb();
@@ -737,7 +839,12 @@ export default {
         try {
           const { ownerRoom: owner, joinerRoom: joiner } = await joinedRoom(ownerDb, joinerDb);
 
-          const admitted = await admitDevice(owner.roomId, DEVICE_B, deps(ownerDb, DEVICE_A));
+          const joinerKeys = await getDeviceKeys(joinerDb);
+          const admitted = await admitDevice(
+            owner.roomId,
+            { deviceId: DEVICE_B, pub: joinerKeys.pub },
+            deps(ownerDb, DEVICE_A),
+          );
           assert(admitted.ok === true, `admitted: ${admitted.reason ?? ""}`);
           assertEqual(admitted.op.kind, "roster-epoch", "a roster-epoch op");
           assertEqual(admitted.op.epoch, 2, "epoch 2");
@@ -748,7 +855,11 @@ export default {
           assertEqual(peerRoom.roster.length, 2, "and now sees itself as a member");
           assertDeepEqual(assertConsistent(peerRoom), [], "chain and roster agree");
 
-          const twice = await admitDevice(owner.roomId, DEVICE_B, deps(ownerDb, DEVICE_A));
+          const twice = await admitDevice(
+            owner.roomId,
+            { deviceId: DEVICE_B, pub: joinerKeys.pub },
+            deps(ownerDb, DEVICE_A),
+          );
           assertEqual(twice.reason, "already-a-member", "idempotent");
         } finally {
           await disposeDb(ownerDb);
@@ -763,9 +874,17 @@ export default {
         const joinerDb = await freshDb();
         try {
           const { joinerRoom } = await joinedRoom(ownerDb, joinerDb);
-          const attempt = await admitDevice(joinerRoom.roomId, "someone", deps(joinerDb, DEVICE_B));
+          const attempt = await admitDevice(
+            joinerRoom.roomId,
+            { deviceId: "someone", pub: pubFor("someone") },
+            deps(joinerDb, DEVICE_B),
+          );
           assertEqual(attempt.ok, false, "refused");
-          assertEqual(attempt.reason, "not-the-owner", "because only the owner signs epochs");
+          assertEqual(
+            attempt.reason,
+            "not-authorized",
+            "a device the roster does not name may not sign an epoch",
+          );
           assertEqual((await readRoom(joinerDb, joinerRoom.roomId)).roster.length, 1, "nothing changed");
         } finally {
           await disposeDb(ownerDb);
@@ -781,7 +900,11 @@ export default {
         const joinerDb = await freshDb();
         try {
           const { ownerRoom: owner, joinerRoom: joiner } = await joinedRoom(ownerDb, joinerDb);
-          await admitDevice(owner.roomId, DEVICE_B, deps(ownerDb, DEVICE_A));
+          await admitDevice(
+            owner.roomId,
+            { deviceId: DEVICE_B, pub: (await getDeviceKeys(joinerDb)).pub },
+            deps(ownerDb, DEVICE_A),
+          );
           const before = (await readRoom(ownerDb, owner.roomId)).roomKey;
 
           const revoked = await revokeDevice(owner.roomId, DEVICE_B, deps(ownerDb, DEVICE_A, 5));

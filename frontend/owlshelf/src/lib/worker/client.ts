@@ -31,6 +31,7 @@ import {
   isReply,
   type BackupExportReply,
   type BackupImportReply,
+  type BackupRestoreReply,
   type DevOp,
   type DevState,
   type MintReply,
@@ -237,6 +238,15 @@ export interface WorkerClient {
   adoptRotation(text: string): Promise<PairingReply>;
   /** Owner-only: remove a device from the roster and rotate the key. */
   revokeDevice(roomId: string, deviceId: string): Promise<PairingReply>;
+  /** Change one device's role, and (owner only) its recovery flag. */
+  setMemberRole(
+    roomId: string,
+    deviceId: string,
+    role: "manager" | "writer" | "reader",
+    recovery?: boolean,
+  ): Promise<PairingReply>;
+  /** Name a device. Naming THIS device is allowed at any role. */
+  setMemberName(roomId: string, deviceId: string, name: string): Promise<PairingReply>;
   /** Purge this device's copy, keeping the signed leave statement. */
   leaveRoom(roomId: string): Promise<void>;
   /** Accept or ignore a staged relay move (§6.7's trust prompt). */
@@ -250,6 +260,8 @@ export interface WorkerClient {
   exportBackup(roomId: string, password: string): Promise<BackupExportReply>;
   /** Load an archive as a NEW shelf. Refusals reject with the reason. */
   importBackup(bytes: Uint8Array, password: string, name?: string): Promise<BackupImportReply>;
+  /** Restore an archive INTO a shelf this device holds, replacing its baseline. */
+  restoreBackup(roomId: string, bytes: Uint8Array, password: string): Promise<BackupRestoreReply>;
   /** Unsolicited worker → tab messages (`blob-arrived`, `sync-status`). */
   onEvent(handler: (event: WorkerEvent) => void): () => void;
   /**
@@ -337,6 +349,17 @@ export function createWorkerClient(
       request<PairingReply>((id) => ({ id, kind: "pairing-adopt", text })),
     revokeDevice: (roomId, deviceId) =>
       request<PairingReply>((id) => ({ id, kind: "pairing-revoke", roomId, deviceId })),
+    setMemberRole: (roomId, deviceId, role, recovery) =>
+      request<PairingReply>((id) => ({
+        id,
+        kind: "pairing-role",
+        roomId,
+        deviceId,
+        role,
+        ...(recovery === undefined ? {} : { recovery }),
+      })),
+    setMemberName: (roomId, deviceId, name) =>
+      request<PairingReply>((id) => ({ id, kind: "pairing-rename", roomId, deviceId, name })),
     leaveRoom: (roomId) => requestVoid((id) => ({ id, kind: "pairing-leave", roomId })),
     resolveRehome: (roomId, accept) =>
       requestVoid((id) => ({ id, kind: "pairing-rehome", roomId, accept })),
@@ -351,6 +374,14 @@ export function createWorkerClient(
         bytes,
         password,
         ...(name === undefined ? {} : { name }),
+      })),
+    restoreBackup: (roomId, bytes, password) =>
+      request<BackupRestoreReply>((id) => ({
+        id,
+        kind: "backup-restore",
+        roomId,
+        bytes,
+        password,
       })),
     onEvent: (handler) => transport.onEvent(handler),
     onPromote: (handler) => promotions?.(handler) ?? (() => {}),

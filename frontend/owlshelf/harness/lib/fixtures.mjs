@@ -13,6 +13,25 @@ export const ROOM_B = "room-b";
 export const DEVICE_A = "dev-a";
 export const DEVICE_B = "dev-b";
 
+/**
+ * A deterministic 32-byte public key for a fixture device id.
+ *
+ * Roster v2 requires a `pub` on every member (§5.10), and these fixtures have no
+ * private key, so a signature check against one of these fails — which is
+ * exactly what a member that cannot sign should do. Tests that DO sign pass the
+ * real `keys.pub` instead; `mintEpoch` refuses a member list whose owner row
+ * carries anybody else's key.
+ */
+export function pubFor(deviceId) {
+  const bytes = new Uint8Array(32);
+  for (let i = 0; i < 32; i += 1) {
+    bytes[i] = (deviceId.charCodeAt(i % deviceId.length) + i * 7 + 1) % 256;
+  }
+  return bytesToB64url(bytes);
+}
+
+export const PUB_A = pubFor(DEVICE_A);
+
 /** A real 32-byte room key. `roomKeyBytes` rejects anything else, so a
  *  fixture with a short key would make every sealing test throw. */
 export const ROOM_KEY = bytesToB64url(new Uint8Array(32).fill(7));
@@ -30,7 +49,7 @@ export function makeRoom(overrides = {}) {
     relayUrl: null,
     keyGen: 1,
     roomKey: roomId === ROOM_B ? ROOM_KEY_B : ROOM_KEY,
-    roster: [{ deviceId: DEVICE_A, role: "owner", addedAt: 0 }],
+    roster: [{ deviceId: DEVICE_A, pub: PUB_A, role: "owner", addedAt: 0 }],
     cursorIn: {},
     nextAuthorSeq: 1,
     clock: { ts: 0, counter: 0 },

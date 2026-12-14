@@ -18,7 +18,7 @@
  * the reducer, and a tab that renders a badge must not drag those in.
  */
 
-import { CLOSE, type SyncStatus } from "./sync";
+import { CLOSE, type SyncNotice, type SyncStatus } from "./sync";
 
 /** The frames the relay uses to say WHY it closed (its `reason` field). */
 export const CLOSE_REASON = {
@@ -249,6 +249,8 @@ export function healthOf(
    * "Local only" when it is in fact shared.
    */
   shared = true,
+  /** Why `attention`, when the engine knows: a rotation, or missing history. */
+  notice: SyncNotice | null = null,
 ): SyncHealth {
   const trouble = lastClose ? describeClose(lastClose.code, lastClose.reason) : null;
   const code = trouble ? ` (${trouble.code})` : "";
@@ -301,14 +303,34 @@ export function healthOf(
   }
 
   if (status === "attention") {
-    return trouble
-      ? { tone: "warn", label: trouble.title, detail: trouble.detail + code, trouble }
-      : {
-          tone: "warn",
-          label: "Needs attention",
-          detail: "This shelf has a pending notice — open it for details.",
-          trouble: null,
-        };
+    if (trouble) {
+      return { tone: "warn", label: trouble.title, detail: trouble.detail + code, trouble };
+    }
+    if (notice === "gap") {
+      // History this device can never get from sync: the peers that remain have
+      // pruned past what is missing. The remedy is not "wait" — it is the two
+      // paths that carry a shelf without a peer: restore a backup into this
+      // shelf, or take a fresh invite from a device that still has the history.
+      return {
+        tone: "warn",
+        label: "Missing history",
+        detail:
+          "This shelf is missing changes that no connected device still has. Restore it from a backup, or ask for a fresh invite from a device that has them.",
+        trouble: null,
+      };
+    }
+    // `rotation`, or an `attention` with no single cause (two responders
+    // disagreeing about the same range): the older, vaguer sentence is the
+    // honest one here.
+    return {
+      tone: "warn",
+      label: "Needs attention",
+      detail:
+        notice === "rotation"
+          ? "This shelf moved on without this device. Ask the owner for a fresh invite to catch up."
+          : "This shelf has a pending notice — open it for details.",
+      trouble: null,
+    };
   }
 
   if (status === "synced") {

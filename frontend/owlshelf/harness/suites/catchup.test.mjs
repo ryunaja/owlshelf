@@ -16,13 +16,14 @@ import {
   chunkByBytes,
   covers,
   electResponder,
+  lowWaterFrom,
   responderLadder,
   serveCatchup,
 } from "../../src/lib/catchup.ts";
 import { endDigest } from "../../src/lib/canonical.ts";
 import { assert, assertDeepEqual, assertEqual } from "../lib/assert.mjs";
 import { withDb } from "../lib/db.mjs";
-import { DEVICE_A, DEVICE_B, ROOM_A, makeOp, makeRoom, seedRoom } from "../lib/fixtures.mjs";
+import { DEVICE_A, DEVICE_B, ROOM_A, ROOM_B, makeOp, makeRoom, seedRoom } from "../lib/fixtures.mjs";
 
 function op(deviceId, authorSeq, opId) {
   return makeOp({ opId, deviceId, authorSeq, hlcTs: 1000 + authorSeq });
@@ -290,6 +291,148 @@ export default {
       },
     },
     {
+      name: "a store that lost its early history says so instead of serving a hole",
+      async run() {
+        // The failure this pins: a responder holding only seq 5.. answers a
+        // device at cursor 0 with 5.., the requester adopts it, its cursor jumps
+        // to 5, and nothing in the exchange ever says what it missed. Compaction
+        // creates that state deliberately; quarantine creates it by accident.
+        await withDb(async (db) => {
+          const room = await seedRoom(db, { cursorIn: { [DEVICE_B]: 9 } });
+          await putOps(db, [op(DEVICE_B, 5, "op-b5"), op(DEVICE_B, 6, "op-b6")]);
+
+          const gapped = await serveCatchup(
+            db,
+            room,
+            { requestId: "r1", cursors: { [DEVICE_B]: 0 }, deviceId: DEVICE_A },
+            { deviceId: DEVICE_A },
+          );
+          assertEqual(gapped.length, 1, "one reply, not a partial range");
+          assertEqual(gapped[0].ops.length, 0, "and it carries NO ops");
+          const end = gapped[0].end;
+          assertEqual(end.count, 0, "an empty count that verifies");
+          assertEqual(end.digest, await endDigest([]), "over the empty range");
+          assertEqual(end.lowWater[DEVICE_B], 5, "and the lowest seq it can serve");
+
+          // A device that already HAS 4 asks for 5 and is served normally: the
+          // refusal is about the hole, not about having pruned.
+          const fine = await serveCatchup(
+            db,
+            room,
+            { requestId: "r2", cursors: { [DEVICE_B]: 4 }, deviceId: DEVICE_A },
+            { deviceId: DEVICE_A },
+          );
+          const served = fine.flatMap((reply) => reply.ops.map((o) => o.opId));
+          assertEqual(served.join(","), "op-b5,op-b6", "the contiguous range is served");
+
+          // An author whose ops are ALL gone is still reported: `lowWater` comes
+          // from the union of the ops, the cursors and our own id, so silence
+          // cannot read as "nothing missing".
+          const prunedAll = await serveCatchup(
+            db,
+            makeRoom({ roomId: ROOM_B, cursorIn: { [DEVICE_B]: 9 } }),
+            { requestId: "r3", cursors: { [DEVICE_B]: 0 }, deviceId: DEVICE_A },
+            { deviceId: DEVICE_A },
+          );
+          assertEqual(prunedAll[0].end.lowWater[DEVICE_B], 10, "cursor + 1, not absent");
+          assertEqual(prunedAll[0].ops.length, 0, "and nothing to send");
+        });
+      },
+    },
+    {
+      name: "a collector refuses a gappy answer, and never calls it complete",
+      async run() {
+        // Three shapes of "not enough", all of which used to verify as `end`:
+        // a lowWater past the next seq we need, a marker with NO lowWater at all,
+        // and a lowWater that is not a map of positive integers.
+        const collector = new CatchupCollector("r1", () => 1_000, { [DEVICE_B]: 3 });
+        const gapped = await collector.accept({
+          requestId: "r1",
+          chunkNo: 0,
+          ops: [],
+          end: {
+            count: 0,
+            digest: await endDigest([]),
+            lowWater: { [DEVICE_B]: 5 },
+            responderCursors: { [DEVICE_B]: 9 },
+            deviceId: DEVICE_A,
+          },
+        });
+        assertEqual(gapped, "gap", "lowWater 5 with cursor 3 is a gap (4 is missing)");
+        assertEqual(collector.state, "broken", "the session is not complete");
+        assertEqual(collector.gapAuthors.join(","), DEVICE_B, "and it names who could not help");
+        assertEqual(collector.isComplete(10_000), false, "still not complete after SETTLE");
+
+        const silent = new CatchupCollector("r2", () => 1_000, {});
+        assertEqual(
+          await silent.accept({
+            requestId: "r2",
+            chunkNo: 0,
+            ops: [],
+            end: { count: 0, digest: await endDigest([]), responderCursors: {}, deviceId: DEVICE_A },
+          }),
+          "gap",
+          "a marker that does not say what it can serve is not enough",
+        );
+
+        const nonsense = new CatchupCollector("r3", () => 1_000, {});
+        assertEqual(
+          await nonsense.accept({
+            requestId: "r3",
+            chunkNo: 0,
+            ops: [],
+            end: {
+              count: 0,
+              digest: await endDigest([]),
+              lowWater: { [DEVICE_B]: "5" },
+              responderCursors: {},
+              deviceId: DEVICE_A,
+            },
+          }),
+          "gap",
+          "a non-numeric lowWater is not trusted",
+        );
+
+        // And the contiguous case still completes: the gate is the hole, not
+        // the presence of the field.
+        const good = new CatchupCollector("r4", () => 1_000, { [DEVICE_B]: 4 });
+        assertEqual(
+          await good.accept({
+            requestId: "r4",
+            chunkNo: 0,
+            ops: [op(DEVICE_B, 5, "op-b5")],
+            end: {
+              count: 1,
+              digest: await endDigest(["op-b5"]),
+              lowWater: { [DEVICE_B]: 5 },
+              responderCursors: { [DEVICE_B]: 5 },
+              deviceId: DEVICE_A,
+            },
+          }),
+          "end",
+          "4 then 5 is contiguous",
+        );
+        assertEqual(good.isComplete(1_000 + SETTLE), true, "and completes after SETTLE");
+      },
+    },
+    {
+      name: "lowWater is the lowest servable seq per author, from ops, cursors or our own id",
+      async run() {
+        const room = makeRoom({ cursorIn: { [DEVICE_B]: 7 }, nextAuthorSeq: 4 });
+        const byAuthor = new Map([
+          [DEVICE_B, [op(DEVICE_B, 5, "op-b5"), op(DEVICE_B, 6, "op-b6")]],
+        ]);
+        const lowWater = lowWaterFrom(byAuthor, room, DEVICE_A);
+        assertEqual(lowWater[DEVICE_B], 5, "the lowest op it still holds");
+        assertEqual(lowWater[DEVICE_A], 4, "own nextAuthorSeq - 1, plus one");
+        assertEqual(
+          lowWaterFrom(new Map(), room, DEVICE_A)[DEVICE_B],
+          8,
+          "with no ops at all: cursor + 1",
+        );
+      },
+    },
+    {
       name: "serveCatchup with nothing to send still sends a verifiable end marker",
       async run() {
         await withDb(async (db) => {
@@ -380,7 +523,13 @@ export default {
           requestId: "r1",
           chunkNo: 0,
           ops: [op(DEVICE_B, 1, "op-b1")],
-          end: { count: 1, digest: "0".repeat(64), responderCursors: {}, deviceId: DEVICE_A },
+          end: {
+            count: 1,
+            digest: "0".repeat(64),
+            lowWater: {},
+            responderCursors: {},
+            deviceId: DEVICE_A,
+          },
         });
         assertEqual(result, "contradiction", "bad digest");
         assertEqual(collector.state, "contradicted", "state");
@@ -398,7 +547,8 @@ export default {
           end: {
             count: 2,
             digest: await endDigest(["op-b1"]),
-            responderCursors: {},
+            lowWater: {},
+          responderCursors: {},
             deviceId: DEVICE_A,
           },
         });
@@ -422,7 +572,8 @@ export default {
           end: {
             count: 1,
             digest: await endDigest(["op-b1"]),
-            responderCursors: {},
+            lowWater: {},
+          responderCursors: {},
             deviceId: DEVICE_A,
           },
         });
@@ -434,7 +585,8 @@ export default {
           end: {
             count: 2,
             digest: await endDigest(["op-b1", "op-b2"]),
-            responderCursors: {},
+            lowWater: {},
+          responderCursors: {},
             deviceId: DEVICE_B,
           },
         });
@@ -455,7 +607,8 @@ export default {
           end: {
             count: 1,
             digest: await endDigest(["op-b1"]),
-            responderCursors: {},
+            lowWater: {},
+          responderCursors: {},
             deviceId: DEVICE_A,
           },
         };
@@ -477,7 +630,8 @@ export default {
           end: {
             count: 1,
             digest: await endDigest(["op-b1"]),
-            responderCursors: {},
+            lowWater: {},
+          responderCursors: {},
             deviceId: DEVICE_A,
           },
         });

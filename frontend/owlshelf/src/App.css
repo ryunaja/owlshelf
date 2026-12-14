@@ -721,6 +721,7 @@
   height: 36px;
   line-height: 36px;
   outline: none;
+  appearance: textfield;
   -moz-appearance: textfield;
 }
 
@@ -2063,16 +2064,20 @@
   padding: 0;
 }
 
+/* A member row is TWO lines: who it is, then what it may do AND what you may do
+   to it. On one line the name, a role control, a recovery toggle and two
+   buttons all lost — the name rendered as "Lin…", which is not a name. */
 .share-member {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
   padding: 8px 10px;
   border: 1px solid var(--border);
   border-radius: 10px;
 }
 
+/* The name line owns the full width. */
 .share-member-body {
   display: flex;
   align-items: center;
@@ -2080,18 +2085,105 @@
   min-width: 0;
 }
 
+/* Authority on the left, verbs on the right, wrapping instead of squeezing on a
+   narrow dialog. */
+.share-member-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 8px;
+  flex-wrap: wrap;
+}
+
 .share-member-id {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12.5px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+}
+
+/* A name is a label, not an identifier: it is set in the body face, and the
+   device id stays one tooltip away for the case where two phones are named
+   alike. */
+.share-member-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1.3;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.share-member-unnamed {
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-muted);
+  opacity: 0.7;
+}
+
+.share-badge--self {
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  color: var(--text-muted);
+}
+
+.share-name-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 5px 8px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+  font-size: 12.5px;
+}
+
+.share-name-input:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* The role control is a badge that happens to be a `<select>`: same size and
+   shape as the read-only role badge, so rows keep their height when a role
+   becomes editable. */
+.share-role-select {
+  min-height: 24px;
+  min-width: 96px;
+  padding: 1px 20px 1px 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  border-radius: 999px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 10.5px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  cursor: pointer;
+}
+
+.share-recovery-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+}
+
+.share-recovery-toggle input {
+  margin: 0;
+  width: 11px;
+  height: 11px;
+  accent-color: var(--danger);
+}
+
 .share-badges {
   display: flex;
+  align-items: center;
   gap: 4px;
-  flex: none;
+  flex: 0 0 auto;
 }
 
 .share-badge {
@@ -2109,6 +2201,18 @@
   color: var(--accent);
 }
 
+/* A manager is not a second owner: same list powers, no key. Muted on purpose
+   so the two never read as the same authority at a glance. */
+.share-badge--manager {
+  border-color: color-mix(in srgb, var(--accent) 55%, var(--border));
+  color: color-mix(in srgb, var(--accent) 70%, var(--text-muted));
+}
+
+.share-badge--recovery {
+  border-color: color-mix(in srgb, var(--danger) 45%, var(--border));
+  color: var(--danger);
+}
+
 .share-badge--online {
   border-color: #4f8a6a;
   color: #3f7a5c;
@@ -2116,8 +2220,23 @@
 
 .share-member-actions {
   display: flex;
+  /* Right-aligned and below the row: one predictable place for the verbs,
+     instead of a second column that squeezes the name. */
+  justify-content: flex-end;
   gap: 6px;
   flex: none;
+}
+
+/* One button size for every row action, including the pair that appears while
+   confirming a removal. A row that grows a button must not resize the others. */
+.share-action {
+  min-width: 88px;
+  min-height: 28px;
+  padding: 0 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 12px;
 }
 
 /* A danger button reads as a button at rest — border and red label — and only
@@ -2180,6 +2299,12 @@
 
 .share-leave-actions {
   display: flex;
+  /* Two labels that both matter ("Export a backup…", "Restore into this
+     shelf…") do not fit one line on a narrow dialog. Wrapping keeps them full
+     size instead of squeezing one label into two lines; `align-items` keeps a
+     ghost and a primary button on the same baseline when they do share a row. */
+  flex-wrap: wrap;
+  align-items: center;
   gap: 8px;
 }
 

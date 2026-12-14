@@ -20,15 +20,15 @@ import {
 } from "../../src/lib/outbox.ts";
 import { assertDeepEqual, assertEqual } from "../lib/assert.mjs";
 import { withDb } from "../lib/db.mjs";
-import { DEVICE_A, DEVICE_B, ROOM_A, makeRoom, seedRoom } from "../lib/fixtures.mjs";
+import { DEVICE_A, DEVICE_B, ROOM_A, makeRoom, pubFor, seedRoom } from "../lib/fixtures.mjs";
 
 const NOW = 1_000_000_000;
 
 function room(overrides = {}) {
   return makeRoom({
     roster: [
-      { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-      { deviceId: DEVICE_B, role: "member", addedAt: 0 },
+      { deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 },
+      { deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "writer", addedAt: 0 },
     ],
     ...overrides,
   });
@@ -128,7 +128,7 @@ export default {
       name: "a peer that left the roster does not block",
       async run() {
         const r = room({
-          roster: [{ deviceId: DEVICE_A, role: "owner", addedAt: 0 }],
+          roster: [{ deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 }],
           lastSeen: { [DEVICE_B]: NOW },
         });
         assertEqual(decideAck(entry(1), r, NOW).acked, true, "pruned on roster change");
@@ -150,7 +150,7 @@ export default {
       name: "contact records cursors but NEVER extends the roster",
       async run() {
         await withDb(async (db) => {
-          await seedRoom(db, { roster: [{ deviceId: DEVICE_A, role: "owner", addedAt: 0 }] });
+          await seedRoom(db, { roster: [{ deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 }] });
           await recordPeerCursors(db, ROOM_A, DEVICE_B, { [DEVICE_A]: 3 }, NOW);
 
           const stored = await db.meta.get(`room:${ROOM_A}`);
@@ -170,8 +170,8 @@ export default {
         await withDb(async (db) => {
           await seedRoom(db, {
             roster: [
-              { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-              { deviceId: DEVICE_B, role: "member", addedAt: 5 },
+              { deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 },
+              { deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "writer", addedAt: 5 },
             ],
           });
           await recordPeerCursors(db, ROOM_A, DEVICE_B, { [DEVICE_A]: 1 }, NOW);

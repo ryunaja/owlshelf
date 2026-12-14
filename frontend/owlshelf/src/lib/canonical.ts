@@ -240,18 +240,33 @@ export const AUDIT_TABLE_ORDER: readonly RowTable[] = ROW_TABLES;
 /**
  * The closed set of control op kinds (plan §6.4).
  *
- * Deliberately THREE. A join request and a leave are not control ops: they
- * carry no authority over the room, so they must not be shaped like something
- * that does. A joiner becomes a member when the OWNER signs an epoch naming it,
- * which is why `roster-epoch` is the only add/remove path there is.
+ * FOUR, and the fourth is a deliberate widening of §6.4's three (§5.7 decision,
+ * 2026-11-30): `reset` authorises replacing the room's baseline with a backup's
+ * row set. It cannot be a row write, because it DISCARDS other people's work —
+ * that is control-plane, not data-plane — and it cannot be a client-side
+ * convention, because a peer must be able to verify that the device which threw
+ * the room away was allowed to.
+ *
+ * A join request and a leave are still NOT control ops: they carry no authority
+ * over the room, so they must not be shaped like something that does. A joiner
+ * becomes a member when the OWNER (or a manager) signs an epoch naming it, which
+ * is why `roster-epoch` is the only add/remove path there is.
  */
-export const CONTROL_KINDS = ["roster-epoch", "rotate-key", "rehome"] as const;
+export const CONTROL_KINDS = ["roster-epoch", "rotate-key", "rehome", "reset"] as const;
 export type ControlKind = (typeof CONTROL_KINDS)[number];
 
 export interface ControlRosterMember {
   deviceId: string;
-  role: "owner" | "member";
+  /** base64url raw Ed25519 public key, 32 bytes. REQUIRED — a member without a
+   *  key could not be checked for anything the roster grants. */
+  pub: string;
+  role: "owner" | "manager" | "writer" | "reader";
   addedAt: number;
+  /** The one extra authority a member can hold, outside its role. */
+  recovery?: boolean;
+  /** The device's human name, inside the signature for the same reason the
+   *  role is: a name nobody signed is a name anybody can claim. */
+  name?: string;
 }
 
 /**
@@ -262,7 +277,8 @@ export interface ControlRosterMember {
 export type ControlBody =
   | { kind: "roster-epoch"; epoch: number; members: readonly ControlRosterMember[] }
   | { kind: "rotate-key"; keyGen: number }
-  | { kind: "rehome"; relayUrl: string };
+  | { kind: "rehome"; relayUrl: string }
+  | { kind: "reset"; epoch: number; sourceRoomId: string; baselineAt: number; digest: string };
 
 /**
  * The exact bytes a control op's signature covers.
@@ -320,6 +336,41 @@ export function controlSignatureInput(
     return concat(head, lp(url));
   }
 
+  if (kind === "reset") {
+    // What the signer is putting its authority behind, field by field: WHICH
+    // roster it was a member of (`epoch`), WHICH shelf the rows came from
+    // (`sourceRoomId`), WHEN that backup was taken (`baselineAt`), and WHICH
+    // bytes exactly (`digest`, the archive's rows-section digest). A reset that
+    // named none of these would authorise "throw the room away" and leave every
+    // peer unable to say what replaced it.
+    const reset = body as {
+      epoch?: unknown;
+      sourceRoomId?: unknown;
+      baselineAt?: unknown;
+      digest?: unknown;
+    };
+    const epoch = reset.epoch;
+    if (!Number.isInteger(epoch) || (epoch as number) < 1) {
+      throw new RangeError("controlSignatureInput: reset needs a positive epoch");
+    }
+    if (typeof reset.sourceRoomId !== "string" || reset.sourceRoomId === "") {
+      throw new RangeError("controlSignatureInput: reset needs a sourceRoomId");
+    }
+    if (!Number.isInteger(reset.baselineAt) || (reset.baselineAt as number) < 0) {
+      throw new RangeError("controlSignatureInput: reset needs a baselineAt");
+    }
+    if (typeof reset.digest !== "string" || !/^[0-9a-f]{64}$/.test(reset.digest)) {
+      throw new RangeError("controlSignatureInput: reset needs a sha256 digest");
+    }
+    return concat(
+      head,
+      u32be(epoch as number),
+      lp(reset.sourceRoomId),
+      u64be(reset.baselineAt as number),
+      lp(reset.digest),
+    );
+  }
+
   const epoch = (body as { epoch?: unknown })?.epoch;
   if (!Number.isInteger(epoch) || (epoch as number) < 1) {
     throw new RangeError("controlSignatureInput: roster-epoch needs a positive epoch");
@@ -332,14 +383,120 @@ export function controlSignatureInput(
     compareBytes(utf8(a.deviceId), utf8(b.deviceId)),
   );
   const parts: Uint8Array<ArrayBuffer>[] = [head, u32be(epoch as number), u32be(sorted.length)];
+  const seen = new Set<string>();
   for (const member of sorted) {
-    if (member.role !== "owner" && member.role !== "member") {
+    if (typeof member.deviceId !== "string" || member.deviceId === "" || member.deviceId.length > 200) {
+      throw new RangeError("controlSignatureInput: bad deviceId");
+    }
+    if (seen.has(member.deviceId)) {
+      throw new RangeError(`controlSignatureInput: ${member.deviceId} appears twice`);
+    }
+    seen.add(member.deviceId);
+    if (typeof member.pub !== "string" || member.pub === "" || member.pub.length > 200) {
+      // Structural, not optional: a member with no key is not a member v2 can
+      // authenticate, and signing one would mint an epoch nobody can check.
+      throw new RangeError(`controlSignatureInput: ${member.deviceId} has no public key`);
+    }
+    if (
+      member.role !== "owner" &&
+      member.role !== "manager" &&
+      member.role !== "writer" &&
+      member.role !== "reader"
+    ) {
       throw new RangeError(`controlSignatureInput: bad role ${String(member.role)}`);
     }
     if (!Number.isInteger(member.addedAt) || member.addedAt < 0) {
       throw new RangeError("controlSignatureInput: bad addedAt");
     }
-    parts.push(lp(member.deviceId), lp(member.role), u64be(member.addedAt));
+    if (member.recovery !== undefined && typeof member.recovery !== "boolean") {
+      throw new RangeError("controlSignatureInput: recovery must be a boolean");
+    }
+    if (member.name !== undefined) {
+      // Normalization happens at the mint (`normalizeDeviceName`); the encoder
+      // only refuses what it cannot encode unambiguously, because a name that
+      // two devices normalize differently is a signature that verifies on one
+      // and fails on the other.
+      if (typeof member.name !== "string" || member.name === "" || member.name.length > 96) {
+        throw new RangeError(`controlSignatureInput: bad name for ${member.deviceId}`);
+      }
+      if (member.name.trim() !== member.name) {
+        throw new RangeError(`controlSignatureInput: ${member.deviceId} has an untrimmed name`);
+      }
+    }
+    parts.push(
+      lp(member.deviceId),
+      lp(member.pub),
+      lp(member.role),
+      u64be(member.addedAt),
+      // Appended AFTER addedAt: one byte, 0 or 1. Existing v1 encodings are not
+      // preserved on purpose (2026-11-24: no room was ever deployed), and the
+      // fixed position keeps two implementations from disagreeing.
+      u8(member.recovery === true ? 1 : 0),
+      // Same rule for the name: present-flag, then the text. A member with no
+      // name and a member named "" must not encode the same, and an older
+      // epoch without names must still verify.
+      u8(member.name === undefined ? 0 : 1),
+      ...(member.name === undefined ? [] : [lp(member.name)]),
+    );
   }
   return concat(...parts);
+}
+
+// ─── Consumer 6: the roster CLAIM signature (§5.10 admission) ──────────────
+
+/**
+ * The bytes a joining device signs to prove it holds the key it offers.
+ *
+ *   "owlshelf/v1" || 0x00 || "roster-claim" || 0x00 ||
+ *   lp(roomId) || 0x00 || lp(deviceId) || 0x00 || lp(pub) || 0x00 ||
+ *   u32be(epoch) || lp(nonce)
+ *
+ * A DIFFERENT domain from `control`: a claim carries no authority over the
+ * room. Domain separation is what stops a claim signature from ever being
+ * replayable as a control op (or the reverse), even though both are made by the
+ * same device key.
+ *
+ * `nonce` is the owner's challenge, so a claim is single-use: without it, a
+ * device the owner removed could replay its old signed admission and walk back
+ * into the roster.
+ */
+export function rosterClaimSignatureInput(
+  roomId: string,
+  deviceId: string,
+  pub: string,
+  epoch: number,
+  nonce: string,
+  name?: string,
+): Uint8Array<ArrayBuffer> {
+  const bounded = (value: string, what: string): string => {
+    if (typeof value !== "string" || value === "" || value.length > 200) {
+      throw new RangeError(`rosterClaimSignatureInput: bad ${what}`);
+    }
+    return value;
+  };
+  const room = bounded(roomId, "roomId");
+  const device = bounded(deviceId, "deviceId");
+  const key = bounded(pub, "pub");
+  const challenge = bounded(nonce, "nonce");
+  if (!Number.isInteger(epoch) || epoch < 1) {
+    throw new RangeError("rosterClaimSignatureInput: bad epoch");
+  }
+  return concat(
+    utf8(PROTOCOL_TAG),
+    u8(0),
+    utf8("roster-claim"),
+    u8(0),
+    lp(room),
+    u8(0),
+    lp(device),
+    u8(0),
+    lp(key),
+    u8(0),
+    u32be(epoch),
+    lp(challenge),
+    // The claimant's display name, signed with the rest: it is the device's own
+    // statement about itself, and the owner copies it into the epoch it signs.
+    u8(name === undefined ? 0 : 1),
+    ...(name === undefined ? [] : [lp(bounded(name, "name"))]),
+  );
 }

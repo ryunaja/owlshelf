@@ -6,7 +6,7 @@ leave the registry untouched. A reordering that registers a connection before
 the room-cap check would let an 11th socket evict nothing but still consume a
 per-IP slot.
 
-**The caps are reservations, not observations** (RELAY-GAPS.md G1). Steps 2 and
+**The caps are reservations, not observations** (gap G1). Steps 2 and
 3 used to read `registry.total` and `ip_count`, then `await` the hello for up to
 `handshake_deadline`, then mutate with no recheck — so every handler that
 arrived inside the same window saw `total=0` and passed. At `global_cap=1`, five
@@ -28,12 +28,14 @@ from typing import Any
 from fastapi import WebSocket
 from starlette.websockets import WebSocketDisconnect
 
+from .connection import Connection
 from .constants import CloseCode, RelayConfig
 from .logging_setup import log_event
 from .protocol import (
     HEARTBEAT_TYPES,
     decode,
     encode,
+    frame_bytes,
     join_refusal_code,
     join_refused_frame,
     joined_frame,
@@ -42,7 +44,6 @@ from .protocol import (
     parse_leave,
     validate_envelope,
 )
-from .connection import Connection
 from .registry import Reservation, RoomRegistry
 
 logger = logging.getLogger("owlshelf.relay")
@@ -77,7 +78,7 @@ def client_ip(websocket: WebSocket, cfg: RelayConfig) -> str:
     `CF-Connecting-IP` is preferred over `X-Forwarded-For` because Cloudflare
     sets it itself and strips any client-supplied copy, while an XFF header is
     appended to by intermediate proxies and its FIRST element can be a value the
-    client sent (RELAY-GAPS.md G2).
+    client sent (gap G2).
     """
     peer = websocket.client.host if websocket.client else "unknown"
     if cfg.trust_forwarded_for and peer in _LOOPBACK:
@@ -146,7 +147,7 @@ async def handle_frame(
     conn.last_seen = now
     conn.missed_pongs = 0
 
-    nbytes = len(raw.encode("utf-8"))
+    nbytes = frame_bytes(raw)
     if nbytes > cfg.frame_cap:
         # uvicorn's --ws-max-size is the primary enforcement; this is the
         # in-process backstop for a deployment that forgot the flag.
@@ -239,7 +240,7 @@ async def _admit(
     # 4. Handshake deadline.
     try:
         raw = await asyncio.wait_for(websocket.receive_text(), cfg.handshake_deadline)
-    except (TimeoutError, asyncio.TimeoutError):
+    except TimeoutError:
         registry.note_refusal(ip)
         await _refuse(websocket, CloseCode.HANDSHAKE_TIMEOUT, "handshake-timeout")
         return None

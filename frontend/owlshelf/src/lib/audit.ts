@@ -13,7 +13,7 @@
 
 import type { OwlshelfDB } from "./db";
 import { auditDigest, type AuditRow } from "./canonical";
-import { ROW_TABLES, type RowTable } from "./stores";
+import { ROW_TABLES, type Room, type RowTable } from "./stores";
 
 /** The three row tables, in the shape the digest wants. */
 interface DigestibleRow {
@@ -65,25 +65,42 @@ export async function collectAuditRows(
 }
 
 /**
- * Per-author adopted-op counts.
+ * Per-author ADOPTED depth: how far into each author's history this device has
+ * got. The same map the audit advertises as `highWater`, computed in one place
+ * so the two can never disagree.
  *
- * audit-4 R4-P2-5: a rows-only digest made two devices with different
- * `pending` depths produce identical digests while their derived conflict
- * lists differed. The digest must see the log's shape, not just its rows.
+ * audit-4 R4-P2-5 added a log-shaped input to the digest because a rows-only
+ * digest made two devices with different `pending` depths agree while their
+ * derived conflict lists differed. The original implementation counted the ops
+ * in `ops` — and compaction invalidated that: pruning means a device that has
+ * compacted holds only the retained tail (say 200 of an author's 20 000) while
+ * a device that has not holds all 20 000. Two healthy, fully converged devices
+ * would then produce different digests with identical high-water marks, which is
+ * rung 2's signature (`rebuild`) — so every audit between them would raise
+ * `attention` forever, on a room with nothing wrong with it.
+ *
+ * The adopted cursor is the same quantity measured the only way pruning cannot
+ * change: "how much of this author's history do I know". The stored log is a
+ * cache of what this device can SERVE, and its size is exactly what §15.2 lets
+ * compaction vary per device.
  */
-export async function countOpsByAuthor(
-  db: OwlshelfDB,
-  roomId: string,
-): Promise<Record<string, number>> {
-  const ops = await db.ops.where("roomId").equals(roomId).toArray();
-  const counts: Record<string, number> = {};
-  for (const op of ops) counts[op.deviceId] = (counts[op.deviceId] ?? 0) + 1;
-  return counts;
+export function adoptedByAuthor(room: Room, deviceId: string): Record<string, number> {
+  return { ...room.cursorIn, [deviceId]: room.nextAuthorSeq - 1 };
 }
 
-/** This device's view of the room, as one digest. */
-export async function localAuditDigest(db: OwlshelfDB, roomId: string): Promise<string> {
-  return auditDigest(await collectAuditRows(db, roomId), await countOpsByAuthor(db, roomId));
+/**
+ * This device's view of the room, as one digest.
+ *
+ * Takes the room it already read rather than re-reading it: the caller has just
+ * built `adoptedByAuthor(room, deviceId)` for the message, and a digest computed
+ * against a SECOND read could describe a state the message does not.
+ */
+export async function localAuditDigest(
+  db: OwlshelfDB,
+  room: Room,
+  deviceId: string,
+): Promise<string> {
+  return auditDigest(await collectAuditRows(db, room.roomId), adoptedByAuthor(room, deviceId));
 }
 
 // ─── The repair ladder ─────────────────────────────────────────────────────

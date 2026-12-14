@@ -29,6 +29,7 @@ import { normalizePutPayload, normalizeResolvePayload } from "./payload";
 import { readRoom, writeRoom } from "./roomMeta";
 import { reduceOp } from "./reduce";
 import { META_KEYS, type OutboxEntry, type RowOp, type RowTable } from "./stores";
+import { isTombstone, isVisible } from "./visible";
 
 // ─── Errors (plan §15.13) ──────────────────────────────────────────────────
 
@@ -141,6 +142,29 @@ function ackFromRecord(record: Record<string, unknown>): CommandAck {
   if (typeof record.opId === "string") return { opIds: [record.opId], rowId };
   if (Array.isArray(record.opIds)) return { opIds: record.opIds as string[], rowId };
   throw new CommandError("internal", "corrupt cmd record");
+}
+
+/**
+ * Mint-side placement check: an item may only be filed on a shelf of its OWN
+ * room, and never on one that has been deleted.
+ *
+ * These are the two rules the reducer cannot enforce — it materializes an item
+ * without knowing which location rows the receiving device has — so the mint
+ * path is the only place they can hold. An ABSENT location row is allowed on
+ * purpose: the tab resolves a shelf before it posts, so the normal path always
+ * has one, and refusing an id whose location op has not arrived yet would turn
+ * "the shelf's op is still in flight" into "you cannot file this". Ownership
+ * and life-cycle are what a caller can get wrong that a peer never can.
+ */
+async function checkShelf(db: OwlshelfDB, roomId: string, locationId: string): Promise<void> {
+  const location = (await db.locations.get(locationId)) as Record<string, unknown> | undefined;
+  if (!location) return;
+  if (location.profileId !== roomId) {
+    throw new CommandError("validation", "That shelf belongs to a different room.");
+  }
+  if (isTombstone(location)) {
+    throw new CommandError("validation", "That shelf has been deleted.");
+  }
 }
 
 // ─── Executor ──────────────────────────────────────────────────────────────
@@ -261,6 +285,7 @@ async function runCommand(
       switch (command.kind) {
         case "putItem": {
           const draft = command.item;
+          await checkShelf(db, command.roomId, command.locationId);
           rowId =
             typeof draft.id === "string" && draft.id.length > 0
               ? draft.id
@@ -305,6 +330,7 @@ async function runCommand(
             // Same-room move: ONE put with the new locationId, no tombstone.
             // A partial move is TWO puts — the new row plus the remainder —
             // because the source row survives.
+            await checkShelf(db, command.roomId, command.destination.locationId);
             if (!partial) {
               rowId = command.itemId;
               const payload = normalizePutPayload(
@@ -357,6 +383,17 @@ async function runCommand(
           if (!destinationRoom) {
             throw new CommandError("validation", `unknown room ${command.destination.roomId}`);
           }
+          // The rotation rule is a property of the DESTINATION too: an op minted
+          // into a room whose owner has rotated away is unreadable by everyone,
+          // and the check at the top of this function only covered the room the
+          // item came FROM (audit 2026-12-14 #1).
+          if (destinationRoom.rotationPending !== undefined) {
+            throw new CommandError(
+              "validation",
+              "The room you are moving to was rotated by its owner. Re-pair with them to keep editing.",
+            );
+          }
+          await checkShelf(db, destinationRoom.roomId, command.destination.locationId);
           const destinationRowId = mintRowId(deviceId, uuid());
           const destinationPayload = normalizePutPayload(
             "items",
@@ -364,6 +401,26 @@ async function runCommand(
             { side: "mint" },
           );
           if (!destinationPayload.ok) throw new CommandError("validation", "invalid item payload");
+
+          // §8.1: a cross-room move copies the bytes into the destination
+          // room's `files` row (same hash, new roomId) in the same transaction.
+          // `files` is keyed by `[roomId+hash]` and blob demand is issued by
+          // that pair, so once the source row is tombstoned nobody in the
+          // destination room can ever answer for the hash — a move whose bytes
+          // are not here would be permanent, silent picture loss (audit
+          // 2026-12-14 #2). Checked BEFORE the put, so a refusal writes nothing.
+          const imageHash = parseIdbUrl(
+            typeof destinationPayload.value.imageUrl === "string"
+              ? destinationPayload.value.imageUrl
+              : undefined,
+          );
+          const sourceFile = imageHash ? await db.files.get([command.roomId, imageHash]) : undefined;
+          if (imageHash && !sourceFile) {
+            throw new CommandError(
+              "validation",
+              "This item's image has not downloaded yet. Open it once, then move it.",
+            );
+          }
 
           const mintDestination = mintInto(destinationRoom);
           await reduceOp(
@@ -376,22 +433,10 @@ async function runCommand(
             }),
           );
 
-          // Copy the blob into the destination room BEFORE the source delete,
-          // in the same transaction (§8.1). `files` is keyed by
-          // `[roomId+hash]`, so the destination needs its own row: a bare hash
-          // cannot find the bytes, and the source tombstone is what keeps the
-          // source copy alive until compaction. A move must never make one
-          // room's blob the other room's only copy.
-          const imageHash = parseIdbUrl(
-            typeof destinationPayload.value.imageUrl === "string"
-              ? destinationPayload.value.imageUrl
-              : undefined,
-          );
-          if (imageHash) {
-            const sourceFile = await db.files.get([command.roomId, imageHash]);
-            if (sourceFile) {
-              await db.files.put({ ...sourceFile, roomId: command.destination.roomId });
-            }
+          // Copied BEFORE the source delete: a move must never make one room's
+          // blob the other room's only copy.
+          if (imageHash && sourceFile) {
+            await db.files.put({ ...sourceFile, roomId: command.destination.roomId });
           }
 
           if (partial) {
@@ -445,6 +490,26 @@ async function runCommand(
 
         case "deleteLocation": {
           rowId = command.locationId;
+          // Cascade in the COMMAND, not in the caller: the dialog promises "all
+          // items inside will be permanently deleted", and a tombstoned
+          // location with live items leaves rows nothing can reach. The tab
+          // used to pre-scan and tombstone them one command at a time, which
+          // left an item created between the scan and this command orphaned —
+          // and N transactions where one belongs (audit 2026-12-14 #4).
+          const contained = (await db.items
+            .where("locationId")
+            .equals(command.locationId)
+            .toArray()) as Array<Record<string, unknown>>;
+          for (const item of contained) {
+            // Another room's row with this locationId is corrupt data, and
+            // minting its delete here would be an op that the reducer rejects
+            // as a cross-room probe. Skip it; it is not ours to delete.
+            if (item.profileId !== command.roomId || !isVisible(item)) continue;
+            await reduceOp(
+              db,
+              mint({ type: "delete", table: "items", rowId: item.id as string }),
+            );
+          }
           await reduceOp(db, mint({ type: "delete", table: "locations", rowId }));
           break;
         }

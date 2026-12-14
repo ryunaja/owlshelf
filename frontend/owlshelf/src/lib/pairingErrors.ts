@@ -41,7 +41,8 @@ export type MintReject =
   | "mint-no-owner" // no ownerPub: the room has no trust pin at all
   | "mint-bad-owner" // ownerPub will not decode to a public key
   | "mint-not-owner" // pinned to another device, so this device cannot sign for it
-  | "mint-no-anchor"; // no signed roster, so there is nothing to hand out
+  | "mint-no-anchor" // no signed roster, so there is nothing to hand out
+  | "mint-not-authorized"; // not an owner or manager of this shelf
 
 /** Why a room action was refused. Storage-level: the fragment was fine. */
 export type RoomReject =
@@ -54,7 +55,10 @@ export type RoomReject =
   | "not-the-owner"
   | "already-a-member"
   | "not-a-member"
-  | "cannot-remove-the-owner";
+  | "not-authorized" // a role that may not do this (writer/reader, or a manager overreach)
+  | "key-mismatch" // that device id is on the roster with a different key
+  | "cannot-remove-the-owner"
+  | "cannot-remove-the-manager";
 
 export const JOIN_REJECT_COPY: Record<JoinReject, string> = {
   "not-a-fragment": "That is not an Owlshelf invite.",
@@ -82,7 +86,12 @@ export const ROOM_REJECT_COPY: Record<RoomReject, string> = {
   "not-the-owner": "Only the device that owns this shelf can do that.",
   "already-a-member": "That device is already on this shelf.",
   "not-a-member": "That device is not on this shelf.",
+  "not-authorized": "You do not have permission to change who is on this shelf.",
+  "key-mismatch":
+    "That device id is already on this shelf with a different key. It was not replaced — ask the owner to re-key the shelf.",
   "cannot-remove-the-owner": "The owner cannot be removed from its own shelf.",
+  "cannot-remove-the-manager":
+    "A manager can only remove writers and readers. Removing a manager, the owner, or a recovery device is the owner's call.",
 };
 
 /**
@@ -103,6 +112,7 @@ export const MINT_REJECT_COPY: Record<MintReject, string> = {
   "mint-bad-owner": "This shelf's owner key is corrupt, so an invite would fail to verify.",
   "mint-not-owner": "This shelf's roster was signed by another device, so this device cannot invite anyone to it.",
   "mint-no-anchor": "This shelf has no signed roster, so there is nothing to hand out. Reopen Owlshelf to let it repair the roster, then share again.",
+  "mint-not-authorized": "Only the owner or a manager of this shelf can invite another device.",
 };
 
 /** Anything the caller cannot name is a bug or a newer bundle, not user text. */

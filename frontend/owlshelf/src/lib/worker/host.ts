@@ -47,10 +47,26 @@ import { createSocketHub } from "../socketHub";
 import { readRoom } from "../roomMeta";
 import { exportRoom, importRoom, setRoomRelayUrl } from "../roomShare";
 import { exportRoomBackup } from "../backupExport";
-import { importBackup } from "../backupImport";
+import { compactRoom } from "../snapshot";
+import { collectBlobs } from "../blobGc";
+import { ExportError } from "../exportFormat";
+import { importBackup, restoreBackup } from "../backupImport";
 import { mintJoinFragment } from "../pairing";
-import { confirmRehome, dismissRehome } from "../control";
-import { createRoom, joinRoom, leaveRoom, rejoinRoom, repairRoom, repairRosters, revokeDevice } from "../rooms";
+import { canMintRoster, confirmRehome, dismissRehome } from "../control";
+import { mayAuthorizeReset } from "../roster";
+import { getDeviceKeys } from "../keys";
+import {
+  createRoom,
+  joinRoom,
+  leaveRoom,
+  rejoinRoom,
+  removeMember,
+  repairRoom,
+  repairRosters,
+  revokeDevice,
+  setMemberName,
+  setMemberRole,
+} from "../rooms";
 import type { OwlshelfDB } from "../db";
 import { META_KEYS } from "../stores";
 import type { Room } from "../stores";
@@ -89,6 +105,15 @@ export interface WorkerHostDeps {
   blobTimeout?: number;
   /** Test seam: `MAX_ATTEMPTS`'s retry cap (§6.6). */
   maxAttempts?: number;
+  /** Test seam: §15.7's retained tail. The shipped value is `TAIL_OPS`
+   *  (20 000), which no test can afford to mint. */
+  compactionTailOps?: number;
+  /** Test seam: §15.11's once-per-24h blob-GC floor. */
+  blobGcInterval?: number;
+  /** Whether the SyncPanel's `dev-*` command surface answers. Defaults to
+   *  `devToolsEnabled(import.meta.env)`, i.e. ON in dev and in the harness, OFF
+   *  in a release build unless `VITE_DEV_PANEL=1`. */
+  devTools?: boolean;
 }
 
 export interface WorkerHost {
@@ -109,6 +134,12 @@ const LOG_LIMIT = 100;
 /** A `CommandError` keeps its code; anything else is `internal`. */
 function toWorkerError(error: unknown): WorkerError {
   if (error instanceof CommandError) {
+    return { code: error.code, message: error.message };
+  }
+  // An archive refusal is a NAMED outcome, not a crash: `bad-password`,
+  // `tampered`, `authority` are things the dialog must phrase differently, and
+  // folding them into `internal` would leave the tab matching on prose.
+  if (error instanceof ExportError) {
     return { code: error.code, message: error.message };
   }
   return {
@@ -145,9 +176,34 @@ function deviceOnline(): boolean {
   return nav?.onLine !== false;
 }
 
+/**
+ * Is the SyncPanel's command surface (`dev-*`) available in this build?
+ *
+ * The panel itself is compiled out of a release (`App.tsx` never imports it),
+ * and this is the other half of that decision: a page script can still post any
+ * request kind it likes to the port, and `dev-import-room` imports an UNSIGNED
+ * room — bypassing the roster the whole pairing flow exists to enforce. So the
+ * handler refuses it unless the build asked for dev tools.
+ *
+ * Same rule as `resolveDefaultRelayUrl`: `DEV === false` is what makes a build a
+ * release. Absent env (Node, the execution harness) is not a release. A
+ * production build that wants the panel (`vite preview` against the real relay)
+ * opts in with `VITE_DEV_PANEL=1`.
+ */
+export function devToolsEnabled(
+  env: { DEV?: boolean; VITE_DEV_PANEL?: string } | undefined,
+): boolean {
+  if (env === undefined) return true;
+  if (env.VITE_DEV_PANEL === "1") return true;
+  return env.DEV !== false;
+}
+
 export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
   const { db, getDeviceId } = deps;
   const ensureOpen = deps.ensureOpen ?? ensureOpenSingleton;
+  const devTools =
+    deps.devTools ??
+    devToolsEnabled(import.meta.env as { DEV?: boolean; VITE_DEV_PANEL?: string } | undefined);
 
   /**
    * ONE socket for every room on a relay (§9 amendment).
@@ -191,8 +247,11 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
     }
     await repairOnce;
   }
+  // `null` is a meaningful value here: a release build with no `VITE_RELAY_URL`
+  // has no fallback relay at all, and passing `undefined` is how the engine is
+  // told so (it then leaves an unpaired room offline, which is the honest state).
   const defaultRelayUrl =
-    deps.defaultRelayUrl === undefined ? DEFAULT_RELAY_URL : deps.defaultRelayUrl;
+    (deps.defaultRelayUrl === undefined ? DEFAULT_RELAY_URL : deps.defaultRelayUrl) ?? undefined;
 
   const engines = new Map<string, SyncEngine>();
 
@@ -220,6 +279,8 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
   const ports = new Set<PortLike>();
   const logs = new Map<string, SyncLogEntry[]>();
   const closes = new Map<string, { code: number; reason: string }>();
+  /** Rooms with a compaction in flight (one at a time, per room). */
+  const compacting = new Map<string, Promise<void>>();
 
   function broadcast(event: WorkerEvent): void {
     for (const port of ports) port.post(event);
@@ -268,7 +329,11 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
       drainInterval: deps.drainInterval,
       blobTimeout: deps.blobTimeout,
       maxAttempts: deps.maxAttempts,
-      onStatus: (status) => {
+      onStatus: (status, notice) => {
+        // §15.7's second trigger: "after each catch-up completion". `synced` is
+        // that moment — and the only one where the log this device holds is
+        // known to be as complete as the room can make it.
+        if (status === "synced") void maybeCompact(roomId);
         log(roomId, "status", undefined, status);
         // A `synced` session is proof the last failure is history, so the code
         // is cleared. Every other status keeps it: the user must still be able
@@ -279,6 +344,7 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
           roomId,
           status,
           lastClose: closes.get(roomId) ?? null,
+          notice,
         });
       },
       onClose: (code, reason) => {
@@ -293,6 +359,27 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
         broadcast({ kind: "blob-arrived", roomId, hash });
       },
       onRepairNeeded: () => log(roomId, "repair", undefined, "4404"),
+      // §15.11's one trigger. NOT the `synced` status: that also fires on a
+      // shelf nobody shares, where no digest was ever verified — and "we
+      // compared state with a peer" is the whole of the gate.
+      onCatchupComplete: () => {
+        // §15.11's grace, from the one registry that has producers: a blob is
+        // uncollectable while a transfer is downloading its bytes, or the sweep
+        // deletes the row underneath a transfer that is about to store it.
+        const held = new Set(engines.get(roomId)?.activeTransfers() ?? []);
+        void collectBlobs(db, roomId, {
+          ...(deps.blobGcInterval === undefined ? {} : { interval: deps.blobGcInterval }),
+          held,
+        })
+          .then((result) => {
+            if (result.ran && result.deleted > 0) {
+              log(roomId, "blob-gc", undefined, `${result.deleted} removed, ${result.kept} kept`);
+            }
+          })
+          .catch(() => {
+            /* the next verified catch-up retries */
+          });
+      },
     });
     // The browser's link state, pushed into the engine (§6.6). Without it a
     // phone in a lift shows "Can't reach the relay (1006)" — blaming a relay it
@@ -326,6 +413,40 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
       throw new CommandError("validation", `no room ${roomId}`);
     }
     attachEngine(room, await getDeviceId());
+  }
+
+  /**
+   * Compact one room, if §15.7 says it is due.
+   *
+   * Called on app open (`room-add`) and on `synced` — which is what "after each
+   * catch-up completion" reduces to, and the only moment this device knows it
+   * has everything a peer can give. `compactRoom` re-checks the trigger itself,
+   * so the two call sites cannot disagree about when it is time.
+   *
+   * One run per room at a time: a `synced` burst (three peers answering) would
+   * otherwise start three folds of the same log and race their snapshots.
+   * Failures are swallowed — a compaction that cannot run is not a sync failure,
+   * and the next trigger tries again.
+   */
+  function maybeCompact(roomId: string): Promise<void> {
+    const running = compacting.get(roomId);
+    if (running) return running;
+    const run = (async () => {
+      try {
+        const result = await compactRoom(db, roomId, {
+          ...(deps.compactionTailOps === undefined ? {} : { tailOps: deps.compactionTailOps }),
+        });
+        if (result.compacted) {
+          log(roomId, "compacted", undefined, `${result.covered} covered, ${result.tail} tail`);
+        }
+      } catch {
+        /* the next trigger retries */
+      } finally {
+        compacting.delete(roomId);
+      }
+    })();
+    compacting.set(roomId, run);
+    return run;
   }
 
   function removeRoom(roomId: string, from: PortLike | undefined): void {
@@ -372,6 +493,11 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
   }
 
   async function dispatch(request: WorkerRequest, from: PortLike | undefined): Promise<unknown> {
+    // One guard for every dev-only kind, before the switch — a new `dev-*` case
+    // added later cannot forget it, which a per-case check would.
+    if (request.kind.startsWith("dev-") && !devTools) {
+      throw new CommandError("validation", `${request.kind} is not available in this build`);
+    }
     switch (request.kind) {
       case "cmd":
         await ready();
@@ -390,7 +516,7 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
         // created while the relay is unset stays local-only and says so.
         const { profile } = await createRoom(
           {
-            relayUrl: defaultRelayUrl,
+            relayUrl: defaultRelayUrl ?? null,
             name: request.data.name,
             type: request.data.type,
             avatarEmoji: request.data.avatarEmoji,
@@ -407,6 +533,10 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
 
       case "room-add":
         await addRoom(request.roomId, from);
+        // §15.7: compaction is checked on app open. It is a WRITE, so it lives
+        // here and not in `syncRuntime`, and it writes only a snapshot today —
+        // pruning waits for catch-up to serve one.
+        void maybeCompact(request.roomId);
         return null;
 
       case "room-remove":
@@ -430,6 +560,23 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
           const outcome = await repairRoom(room, { db, getDeviceId });
           if (outcome === "not-this-device") return { ok: false, reason: "mint-not-owner" };
           room = (await readRoom(db, request.roomId)) ?? room;
+        }
+        // Who may hand the room key out: the owner OR a manager (§5.10).
+        //
+        // A manager could already add a writer/reader by signing an epoch, so
+        // refusing it an invite would be theatre — the capability is the same,
+        // and the invite is only the transport for the key. What it may NOT do is
+        // unchanged: a manager-signed epoch cannot name another manager, so a
+        // device that joins from a manager's invite still lands as a plain writer.
+        //
+        // Checked HERE and not only in the dialog: `RoomInfo.canManage` is data
+        // the tab renders, and a tab is not an authority. `canMintRoster` is the
+        // same predicate `admitDevice` uses, so a device whose key is not the one
+        // on its roster row (a wiped store wearing an id) is refused too.
+        const actor = await getDeviceId();
+        const keys = await getDeviceKeys(db);
+        if (!canMintRoster(room, keys, actor)) {
+          return { ok: false, reason: "mint-not-authorized" };
         }
         // The minter takes the STORED room, so the fragment cannot be minted
         // from a roomId alone and cannot forget the anchor (§6.7, N4).
@@ -459,24 +606,103 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
 
       case "pairing-revoke": {
         await ready();
-        const result = await revokeDevice(request.roomId, request.deviceId, { db, getDeviceId });
-        if (!result.ok) return { ok: false, reason: result.reason };
+        const actor = await getDeviceId();
+        const current = await readRoom(db, request.roomId);
+        const me = current?.roster.find((member) => member.deviceId === actor);
 
-        // §6.7 step 3: the signed notice goes into the OLD room FIRST — while
-        // the engine still holds the old generation, so it is sealed with the
-        // old key and reaches the sockets that are still on the old hash.
+        // ── Owner: remove + ROTATE. The two halves are one operation, because
+        //    only the new key takes the removed device's access away (§6.7).
+        if (current !== undefined && me?.role === "owner") {
+          const result = await revokeDevice(request.roomId, request.deviceId, { db, getDeviceId });
+          if (!result.ok) return { ok: false, reason: result.reason };
+
+          // §6.7 step 3: the signed notice goes into the OLD room FIRST — while
+          // the engine still holds the old generation, so it is sealed with the
+          // old key and reaches the sockets that are still on the old hash.
+          const engine = engines.get(request.roomId);
+          const notified = engine
+            ? await engine.sendEnvelope("control", { type: "control-op", op: result.notice })
+            : false;
+
+          // Then the owner moves to the new generation.
+          await rebind(result.room);
+          const reply: PairingReply = {
+            ok: true,
+            roomId: result.room.roomId,
+            keyGen: result.room.keyGen,
+            notified,
+            rotated: true,
+          };
+          return reply;
+        }
+
+        // ── Manager: remove from the LIST, no rotation. A manager may not
+        //    rotate, so the device keeps working until the owner re-keys. The
+        //    reply carries `rotated: false` so the dialog cannot claim more than
+        //    happened; `removeMember` refuses anything above a writer/reader.
+        const removed = await removeMember(request.roomId, request.deviceId, { db, getDeviceId });
+        if (!removed.ok) return { ok: false, reason: removed.reason };
         const engine = engines.get(request.roomId);
         const notified = engine
-          ? await engine.sendEnvelope("control", { type: "control-op", op: result.notice })
+          ? await engine.sendEnvelope("control", { type: "control-op", op: removed.op })
           : false;
-
-        // Then the owner moves to the new generation.
-        await rebind(result.room);
         const reply: PairingReply = {
           ok: true,
-          roomId: result.room.roomId,
-          keyGen: result.room.keyGen,
+          roomId: request.roomId,
+          keyGen: removed.room.keyGen,
           notified,
+          rotated: removed.rotated,
+        };
+        return reply;
+      }
+
+      case "pairing-role": {
+        await ready();
+        // A role change is an epoch like any other, so the same three steps:
+        // mint and apply locally, broadcast the signed result, report what the
+        // room actually says now. The dialog re-reads the roster from its own
+        // liveQuery, so a refused delta shows up as "nothing changed" rather
+        // than as a claimed success.
+        const edited = await setMemberRole(
+          request.roomId,
+          request.deviceId,
+          { role: request.role, recovery: request.recovery },
+          { db, getDeviceId },
+        );
+        if (!edited.ok) return { ok: false, reason: edited.reason };
+        const engine = engines.get(request.roomId);
+        const notified =
+          edited.op === null
+            ? false
+            : await engine?.sendEnvelope("control", { type: "control-op", op: edited.op });
+        const reply: PairingReply = {
+          ok: true,
+          roomId: request.roomId,
+          keyGen: edited.room.keyGen,
+          notified: notified === true,
+          rotated: false,
+        };
+        return reply;
+      }
+
+      case "pairing-rename": {
+        await ready();
+        const renamed = await setMemberName(request.roomId, request.deviceId, request.name, {
+          db,
+          getDeviceId,
+        });
+        if (!renamed.ok) return { ok: false, reason: renamed.reason };
+        const engine = engines.get(request.roomId);
+        const notified =
+          renamed.op === null
+            ? false
+            : await engine?.sendEnvelope("control", { type: "control-op", op: renamed.op });
+        const reply: PairingReply = {
+          ok: true,
+          roomId: request.roomId,
+          keyGen: renamed.room.keyGen,
+          notified: notified === true,
+          rotated: false,
         };
         return reply;
       }
@@ -533,6 +759,7 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
           (ownerKeyRow as { pub?: string } | undefined)?.pub === room.ownerPub;
         const onRoster =
           deviceId !== null && (room?.roster.some((m) => m.deviceId === deviceId) ?? false);
+        const me = deviceId === null ? undefined : room?.roster.find((m) => m.deviceId === deviceId);
         const info: RoomInfo = {
           roomId: request.roomId,
           deviceId,
@@ -546,10 +773,18 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
             !holdsOwnerKey,
           // Role is DATA, not authorization (§6.7): it decides which buttons the
           // share screen offers, and the signature check happens in `rooms.ts`.
-          isOwner:
+          isOwner: me?.role === "owner",
+          // Role and "may manage" are DATA, not authorization (§6.7): they
+          // decide which buttons are offered. The signature check happens in
+          // `rooms.ts`, so a lying record here can only produce a refusal.
+          role: me?.role ?? null,
+          canManage:
             room !== undefined &&
             deviceId !== null &&
-            room.roster.some((m) => m.role === "owner" && m.deviceId === deviceId),
+            (me?.role === "owner" || me?.role === "manager"),
+          // Same status as `canManage`: a UI hint. The refusal that matters is
+          // `restoreBackup`'s own, where the signature is actually produced.
+          mayRestore: room !== undefined && deviceId !== null && mayAuthorizeReset(room, deviceId),
           keyGen: room?.keyGen ?? 0,
           rotationPending: room?.rotationPending ?? null,
           pendingRelayUrl: room?.pendingRelayUrl ?? null,
@@ -675,7 +910,7 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
           {
             bytes: request.bytes,
             password: request.password,
-            relayUrl: defaultRelayUrl,
+            relayUrl: defaultRelayUrl ?? null,
             ...(request.name === undefined ? {} : { name: request.name }),
           },
           { db, getDeviceId },
@@ -684,6 +919,35 @@ export function createWorkerHost(deps: WorkerHostDeps): WorkerHost {
         // The room enters the engine set through `syncRuntime`'s liveQuery on
         // `meta`, exactly like a created one — no special case here.
         return imported;
+      }
+
+      // The LOAD path's other half. `restoreBackup` writes rows inside a room
+      // that is already here, behind a `reset` this device signs with the room
+      // key — which is why it runs here (§5.5) and not in the dialog.
+      case "backup-restore": {
+        await ready();
+        const restored = await restoreBackup(
+          { bytes: request.bytes, password: request.password, roomId: request.roomId },
+          { db, getDeviceId },
+        );
+        // The signed reset goes out AFTER the rows are committed: a peer must
+        // never learn of a baseline this device does not yet hold. `notified`
+        // is what the dialog needs to say "the other devices have not heard
+        // yet" instead of implying the shelf converged.
+        const engine = engines.get(request.roomId);
+        const notified = engine
+          ? await engine.sendEnvelope("control", { type: "control-op", op: restored.op })
+          : false;
+        log(
+          restored.roomId,
+          "backup-restored",
+          undefined,
+          `${restored.written} written, ${restored.removed} removed, notified=${String(notified)}`,
+        );
+        // The op has been sent above; the tab gets the outcome only.
+        const { op, ...reply } = restored;
+        void op;
+        return { ...reply, notified };
       }
 
       case "dev-export-room":

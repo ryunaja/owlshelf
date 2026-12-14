@@ -8,14 +8,22 @@
  */
 
 import {
+  adoptedByAuthor,
   auditMismatchAction,
   collectAuditRows,
-  countOpsByAuthor,
   localAuditDigest,
 } from "../../src/lib/audit.ts";
+import { compactRoom } from "../../src/lib/snapshot.ts";
+import { readRoom, writeRoom } from "../../src/lib/roomMeta.ts";
 import { assert, assertDeepEqual, assertEqual } from "../lib/assert.mjs";
 import { withDb } from "../lib/db.mjs";
 import { DEVICE_A, DEVICE_B, ROOM_A, makeOp, seedRoom } from "../lib/fixtures.mjs";
+
+/** The room as a digest caller has it: read fresh, because `adoptedByAuthor`
+ *  comes from the record and not from the log. */
+async function roomOf(db) {
+  return readRoom(db, ROOM_A);
+}
 
 function row(id, overrides = {}) {
   return {
@@ -60,10 +68,10 @@ export default {
         await withDb(async (db) => {
           await seedRoom(db);
           await db.items.put(row("item-1"));
-          const live = await localAuditDigest(db, ROOM_A);
+          const live = await localAuditDigest(db, await roomOf(db), DEVICE_A);
 
           await db.items.put(row("item-1", { deletedAt: 1234 }));
-          const dead = await localAuditDigest(db, ROOM_A);
+          const dead = await localAuditDigest(db, await roomOf(db), DEVICE_A);
 
           assert(live !== dead, "the tombstone must change the digest");
         });
@@ -75,28 +83,31 @@ export default {
         await withDb(async (db) => {
           await seedRoom(db);
           await db.items.put(row("item-1"));
-          const before = await localAuditDigest(db, ROOM_A);
+          const before = await localAuditDigest(db, await roomOf(db), DEVICE_A);
 
           await db.items.put(row("item-other", { profileId: "room-b" }));
-          const after = await localAuditDigest(db, ROOM_A);
+          const after = await localAuditDigest(db, await roomOf(db), DEVICE_A);
 
           assertEqual(before, after, "another room's row is invisible here");
         });
       },
     },
     {
-      name: "countOpsByAuthor counts the log, not the rows",
+      name: "adoptedByAuthor reads the record, not the stored log",
       async run() {
+        // The map the message carries as `highWater` and the digest consumes are
+        // ONE value. Counting `ops` instead — the first implementation — made a
+        // pruned device disagree with an unpruned one, which is rung 2's
+        // signature (`rebuild`) over a room with nothing wrong with it.
         await withDb(async (db) => {
-          await seedRoom(db);
+          await seedRoom(db, { cursorIn: { [DEVICE_B]: 7 }, nextAuthorSeq: 3 });
           await db.ops.put(makeOp({ opId: "op-a1", deviceId: DEVICE_A, authorSeq: 1 }));
-          await db.ops.put(makeOp({ opId: "op-a2", deviceId: DEVICE_A, authorSeq: 2 }));
-          await db.ops.put(makeOp({ opId: "op-b1", deviceId: DEVICE_B, authorSeq: 1 }));
 
+          const room = await roomOf(db);
           assertDeepEqual(
-            await countOpsByAuthor(db, ROOM_A),
-            { [DEVICE_A]: 2, [DEVICE_B]: 1 },
-            "per author",
+            adoptedByAuthor(room, DEVICE_A),
+            { [DEVICE_B]: 7, [DEVICE_A]: 2 },
+            "each author's adopted depth, and our own from nextAuthorSeq",
           );
         });
       },
@@ -105,16 +116,43 @@ export default {
       name: "the digest sees the log's shape, not just its rows",
       async run() {
         // audit-4 R4-P2-5: two devices with different `pending` depths produced
-        // identical rows-only digests while their conflict lists differed.
+        // identical rows-only digests while their conflict lists differed. The
+        // shape is now the ADOPTED depth, so it moves when a cursor moves.
         await withDb(async (db) => {
           await seedRoom(db);
           await db.items.put(row("item-1"));
-          const shallow = await localAuditDigest(db, ROOM_A);
+          const shallow = await localAuditDigest(db, await roomOf(db), DEVICE_A);
 
-          await db.ops.put(makeOp({ opId: "op-extra", deviceId: DEVICE_B, authorSeq: 1 }));
-          const deep = await localAuditDigest(db, ROOM_A);
+          const room = await readRoom(db, ROOM_A);
+          await writeRoom(db, { ...room, cursorIn: { [DEVICE_B]: 1 } });
+          const deep = await localAuditDigest(db, await roomOf(db), DEVICE_A);
 
-          assert(shallow !== deep, "an extra op must change the digest");
+          assert(shallow !== deep, "an adopted op must change the digest");
+        });
+      },
+    },
+    {
+      name: "pruning the log does NOT change the digest",
+      async run() {
+        // The regression this exists for: compaction deletes covered ops, so a
+        // digest over the stored log made two converged devices disagree the
+        // moment ONE of them compacted — every audit would then report `rebuild`
+        // and both would sit in `attention` forever.
+        await withDb(async (db) => {
+          await seedRoom(db, { nextAuthorSeq: 4 });
+          await db.items.put(row("item-1"));
+          for (const seq of [1, 2, 3]) {
+            await db.ops.put(makeOp({ opId: `op-${seq}`, authorSeq: seq, hlcTs: 1000 + seq }));
+          }
+          await db.outbox.toCollection().modify({ state: "acked" });
+          const before = await localAuditDigest(db, await roomOf(db), DEVICE_A);
+
+          const compacted = await compactRoom(db, ROOM_A, { tailOps: 1, force: true });
+          assertEqual(compacted.pruned, true, "the log really was pruned");
+          assertEqual(await db.ops.count(), 1, "one op retained");
+
+          const after = await localAuditDigest(db, await roomOf(db), DEVICE_A);
+          assertEqual(after, before, "the digest describes what we KNOW, not what we kept");
         });
       },
     },
@@ -126,8 +164,8 @@ export default {
           await db.items.put(row("item-1"));
           await db.ops.put(makeOp({ opId: "op-1", authorSeq: 1 }));
 
-          const first = await localAuditDigest(db, ROOM_A);
-          const second = await localAuditDigest(db, ROOM_A);
+          const first = await localAuditDigest(db, await roomOf(db), DEVICE_A);
+          const second = await localAuditDigest(db, await roomOf(db), DEVICE_A);
           assertEqual(first, second, "deterministic");
         });
       },

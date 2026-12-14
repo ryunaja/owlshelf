@@ -13,7 +13,7 @@
  */
 
 import { admitRemoteOp } from "./reduce";
-import { auditMismatchAction, countOpsByAuthor, localAuditDigest } from "./audit";
+import { adoptedByAuthor, auditMismatchAction, localAuditDigest } from "./audit";
 import {
   BlobTransfer,
   BLOB_TIMEOUT,
@@ -41,12 +41,15 @@ import {
   type Envelope,
   type EnvelopeKind,
 } from "./envelope";
-import { applyControlOp, readControlOp } from "./control";
+import { applyControlOp, canMintRoster, readControlOp, resetRecordOp } from "./control";
 import { pruneRoom } from "./gc";
 import { getDeviceKeys } from "./keys";
 import { drainPlan, noteAttempt, recordPeerCursors, touchPeer } from "./outbox";
+import { mintRosterClaim, mintRosterNonce, readRosterClaim, verifyRosterClaim } from "./roster";
 import { admitDevice } from "./rooms";
+import { getDeviceName } from "./deviceName";
 import { readRoom } from "./roomMeta";
+import { acceptSnapshot } from "./snapshot";
 import type { Room, RosterMember, RowOp } from "./stores";
 
 // ─── Status (§15.14) ───────────────────────────────────────────────────────
@@ -62,6 +65,9 @@ import type { Room, RosterMember, RowOp } from "./stores";
  * the network (nothing to retry, nothing to charge to the relay), the second is
  * the retry ladder giving up after `MAX_ATTEMPTS` and waiting for a human.
  */
+/** Why a room is in `attention`, when the engine knows. */
+export type SyncNotice = "rotation" | "gap";
+
 export type SyncStatus =
   | "offline"
   | "device-offline"
@@ -213,6 +219,18 @@ export function backoffDelay(attempt: number, random: () => number = Math.random
 // ─── Socket seam ───────────────────────────────────────────────────────────
 
 export interface SocketLike {
+  /**
+   * The connection id the RELAY knows this room by, when the socket is SHARED.
+   *
+   * A dedicated socket is identified by the `connId` in its hello, so this is
+   * absent. A room on a shared wire (`socketHub.ts`) never sends a hello of its
+   * own: it JOINS the connection another room already admitted, and the relay
+   * therefore lists it in presence under THAT connection's id. An engine that
+   * kept comparing presence against the id it minted would be invisible to its
+   * own room — `peers` would include its own connection, the responder ladder
+   * would never contain it, and it would never serve a catch-up request.
+   */
+  connId?: string | null;
   send(data: string): void;
   close(code?: number, reason?: string): void;
   onopen: ((event: unknown) => void) | null;
@@ -227,16 +245,39 @@ const defaultSocketFactory: SocketFactory = (url) =>
   new WebSocket(url) as unknown as SocketLike;
 
 /**
- * Where a room with no `relayUrl` of its own should dial.
+ * Where a room that has no `relayUrl` of its own should dial — or nothing.
  *
- * `relayUrl` is per-room and written by pairing (§6.7), which does not exist
- * yet — so every room ships `null` and `connect()` stays offline by design.
- * This is the app-level fallback that lets a fresh profile reach the relay
- * before pairing lands. `VITE_RELAY_URL` overrides it for a real deployment;
- * the localhost default is the dev relay (`backend/app/relay/app.py`).
+ * `relayUrl` is per-room and written by pairing (§6.7), so a shared room carries
+ * its own. This is the fallback for the ones that do not, and there are two
+ * cases it must keep apart:
+ *
+ *  - **A build with `VITE_RELAY_URL`** gets that URL. That is the release shape.
+ *  - **A release build without it gets NOTHING.** The localhost default is the
+ *    dev relay (`backend/app/relay/app.py`), and a `ws://localhost:8000/ws`
+ *    inlined into a phone's bundle is a socket to the phone itself: the engine
+ *    would spend its whole retry ladder dialling it and the badge would blame a
+ *    relay the user was never given. A room stays local until pairing hands it
+ *    a relay, which is the plan's own rule ("a room nobody has paired with stays
+ *    offline").
+ *
+ * `DEV` therefore gates the localhost default, not `VITE_RELAY_URL`: `npm run
+ * dev` reaches the local relay with no configuration, and `npm run build` with
+ * no env var cannot.
  */
-export const DEFAULT_RELAY_URL: string =
-  (import.meta.env?.VITE_RELAY_URL as string | undefined) ?? "ws://localhost:8000/ws";
+export function resolveDefaultRelayUrl(
+  env: { VITE_RELAY_URL?: string; DEV?: boolean } | undefined,
+): string | null {
+  const configured = env?.VITE_RELAY_URL;
+  if (configured !== undefined && configured !== "") return configured;
+  // `DEV === false` is the only signal that this is a RELEASE build, and it is
+  // the one that matters: absent env (Node, the execution harness) is not a
+  // release, so it keeps the dev relay and every fixture behaves as it did.
+  return env?.DEV === false ? null : "ws://localhost:8000/ws";
+}
+
+export const DEFAULT_RELAY_URL: string | null = resolveDefaultRelayUrl(
+  import.meta.env as { VITE_RELAY_URL?: string; DEV?: boolean } | undefined,
+);
 
 // ─── Engine ────────────────────────────────────────────────────────────────
 
@@ -248,7 +289,7 @@ export interface SyncEngineOptions {
   now?: () => number;
   randomUUID?: () => string;
   random?: () => number;
-  onStatus?: (status: SyncStatus) => void;
+  onStatus?: (status: SyncStatus, notice: SyncNotice | null) => void;
   /** Called for every socket close, BEFORE the close is acted on.
    *
    *  Without this, a refused origin (4401) and an unreachable relay (1006)
@@ -261,6 +302,17 @@ export interface SyncEngineOptions {
   onRepairNeeded?: () => void;
   /** Called when a blob finished downloading and was verified + stored. */
   onBlob?: (hash: string) => void;
+  /**
+   * Called once per catch-up that reached a verified end digest AND cleared
+   * SETTLE (§6.6). Nothing else in the engine may claim that state.
+   *
+   * It exists because §15.11 gates blob GC on exactly this: "GC may run only
+   * after a catch-up end digest verifies AND the SETTLE window passes". A caller
+   * that keyed off the `synced` STATUS instead would also fire on an unshared
+   * shelf, where no digest was ever verified — a weaker claim wearing the same
+   * word.
+   */
+  onCatchupComplete?: () => void;
   /** Dialled when the room has no `relayUrl` of its own. Omit to keep the
    *  plan's "a room nobody has paired with stays offline" behaviour. */
   defaultRelayUrl?: string;
@@ -279,6 +331,16 @@ export interface SyncEngineOptions {
   /** Test seam: `CATCHUP_TIMEOUT`'s answer deadline. */
   catchupTimeout?: number;
 }
+
+/** How long a `roster-challenge` nonce stays spendable (§5.10). Long enough
+ *  for a slow sealed round-trip, short enough that a captured claim is stale
+ *  before it is useful. */
+const ROSTER_CHALLENGE_TTL = 60_000;
+
+/** The most challenges one engine will hold unspent. A peer that asks in a loop
+ *  must not grow a map: the cap drops the oldest, which is the one nearest its
+ *  own expiry anyway. */
+const ROSTER_CHALLENGE_CAP = 32;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -302,13 +364,14 @@ export class SyncEngine {
   private readonly now: () => number;
   private readonly randomUUID: () => string;
   private readonly random: () => number;
-  private readonly onStatus: ((status: SyncStatus) => void) | undefined;
+  private readonly onStatus: ((status: SyncStatus, notice: SyncNotice | null) => void) | undefined;
   private readonly onClose: ((code: number, reason: string) => void) | undefined;
   private readonly onEnvelope:
     | ((kind: EnvelopeKind, body: unknown, from: string | undefined) => void)
     | undefined;
   private readonly onRepairNeeded: (() => void) | undefined;
   private readonly onBlob: ((hash: string) => void) | undefined;
+  private readonly onCatchupComplete: (() => void) | undefined;
   private readonly defaultRelayUrl: string | undefined;
   private readonly hiddenDisconnect: number;
   private readonly auditInterval: number;
@@ -323,6 +386,8 @@ export class SyncEngine {
   private connId: string | null = null;
   private presence: string[] = [];
   private status: SyncStatus = "offline";
+  /** Why, when the status is `attention`. */
+  private notice: SyncNotice | null = null;
   private attempt = 0;
   /** Set by the host from `navigator.onLine` + the online/offline events. A
    *  device with no network is not a failed relay, and the ladder must not
@@ -341,6 +406,20 @@ export class SyncEngine {
   private frameQueue: Promise<void> = Promise.resolve();
 
   private readonly collectors = new Map<string, CatchupCollector>();
+  /**
+   * Peers that answered "I cannot cover the range", by connection id.
+   *
+   * The fan-out exists because no single peer may be the whole story, and a
+   * refusal is exactly as partial as an answer: a peer that pruned its early
+   * history cannot help, while the peer next to it can. So a refusal removes a
+   * candidate for THIS attempt instead of ending it — only when every peer has
+   * refused is the room genuinely stuck.
+   *
+   * Cleared on every presence change: a peer that gains history (a restore, a
+   * reload from a fuller copy) must be tried again, and the set is small enough
+   * that re-trying costs one frame per member.
+   */
+  private readonly refusedServers = new Set<string>();
   /** requestId → its answer deadline (see `CATCHUP_TIMEOUT`). */
   private readonly catchupTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** When a peer last proved it is talking to us (a verified envelope). The
@@ -349,6 +428,11 @@ export class SyncEngine {
   private lastPeerContact = 0;
   /** connId → the high-water marks that peer advertised in its last audit. */
   private readonly highWater = new Map<string, Record<string, number>>();
+
+  /** nonce → the peer a `roster-challenge` was issued to, and when. One entry
+   *  per challenge in flight; deleted the moment a claim spends it, so a claim
+   *  is single-use even when it is refused afterwards. */
+  private readonly rosterChallenges = new Map<string, { deviceId: string; at: number }>();
 
   /** requestId → the suppression timer for a non-elected ladder position. */
   private readonly pendingServe = new Map<string, ReturnType<typeof setTimeout>>();
@@ -376,6 +460,7 @@ export class SyncEngine {
     this.onEnvelope = options.onEnvelope;
     this.onRepairNeeded = options.onRepairNeeded;
     this.onBlob = options.onBlob;
+    this.onCatchupComplete = options.onCatchupComplete;
     this.defaultRelayUrl = options.defaultRelayUrl;
     this.hiddenDisconnect = options.hiddenDisconnect ?? HIDDEN_DISCONNECT;
     this.auditInterval = options.auditInterval ?? AUDIT_INTERVAL;
@@ -406,8 +491,24 @@ export class SyncEngine {
    * in "syncing" forever on a profile that had never been shared.
    */
   get peers(): readonly string[] {
-    if (this.connId === null) return this.presence;
-    return this.presence.filter((connId) => connId !== this.connId);
+    // `connId` is what THIS engine minted; on a shared wire the relay knows the
+    // room by the connection's id instead, and `presence` speaks in those. See
+    // `SocketLike.connId`.
+    const self = this.relayConnId;
+    if (self === null) return this.presence;
+    return this.presence.filter((connId) => connId !== self);
+  }
+
+  /**
+   * The connection id the relay lists us under for THIS room.
+   *
+   * A dedicated socket is admitted by its own hello, so the minted id is right.
+   * A room that joined a shared wire never had a hello of its own and must use
+   * the connection's id, which the hub exposes on the socket.
+   */
+  private get relayConnId(): string | null {
+    const shared = this.socket?.connId ?? null;
+    return typeof shared === "string" && shared !== "" ? shared : this.connId;
   }
 
   get members(): readonly string[] {
@@ -421,13 +522,17 @@ export class SyncEngine {
   }
 
   get connectionId(): string | null {
-    return this.connId;
+    return this.relayConnId;
   }
 
-  private setStatus(next: SyncStatus): void {
-    if (this.status === next) return;
+  private setStatus(next: SyncStatus, notice: SyncNotice | null = null): void {
+    // `notice` is compared too: two different causes share `attention` (a
+    // rotation and a gap), and a user told "pending notice" about history no
+    // device can supply is looking for a dialog that will not open.
+    if (this.status === next && this.notice === notice) return;
     this.status = next;
-    this.onStatus?.(next);
+    this.notice = notice;
+    this.onStatus?.(next, notice);
   }
 
   /**
@@ -816,16 +921,18 @@ export class SyncEngine {
   async sendAudit(): Promise<boolean> {
     const room = await this.currentRoom();
     if (!room || !this.socket) return false;
-    const digest = await localAuditDigest(this.db, room.roomId);
-    const counts = await countOpsByAuthor(this.db, room.roomId);
-    const highWater = { ...room.cursorIn, [this.deviceId]: room.nextAuthorSeq - 1 };
+    // One map, digested AND advertised: `counts` used to be a second field
+    // counting stored ops, which compaction makes differ between healthy peers
+    // (one pruned, one not). The digest's log-shaped half is the ADOPTED depth,
+    // which is the same map the message already carries as `highWater`.
+    const highWater = adoptedByAuthor(room, this.deviceId);
+    const digest = await localAuditDigest(this.db, room, this.deviceId);
     // `deviceId` is sealed alongside the marks for the same reason the catch-up
     // bodies carry it: presence only names connectionIds, and the ack rule
     // needs to attribute these marks to a roster member. Without it the audit
     // is unattributable and its adoption proof is discarded.
     return this.sendEnvelope("audit", {
       highWater,
-      counts,
       digest,
       deviceId: this.deviceId,
     });
@@ -953,13 +1060,29 @@ export class SyncEngine {
     const peers = this.peers;
     if (!room || peers.length === 0) return null;
 
+    const targets = peers.filter((connId) => !this.refusedServers.has(connId));
+    if (targets.length === 0) {
+      // Everyone we can reach has said it cannot cover us. `attention`, not
+      // `waiting-peer`: waiting implies a peer that will eventually answer, and
+      // this is the state where none can. Derived here rather than in the
+      // refusal handler so a fresh call (presence, a retry) lands in the same
+      // place.
+      this.setStatus("attention", "gap");
+      return null;
+    }
+
     const requestId = this.randomUUID();
     const request = buildCatchupRequest(room, requestId, this.deviceId);
-    this.collectors.set(requestId, new CatchupCollector(requestId, this.now));
+    // The collector judges the responder's `lowWater` against what THIS device
+    // already has, so the request's cursors travel with it.
+    this.collectors.set(
+      requestId,
+      new CatchupCollector(requestId, this.now, { ...room.cursorIn }),
+    );
     this.armCatchupTimeout(requestId);
     this.setStatus("syncing");
 
-    for (const connId of peers) {
+    for (const connId of targets) {
       await this.sendEnvelope("catchup-request", request, connId);
     }
     return requestId;
@@ -1066,12 +1189,24 @@ export class SyncEngine {
     // presence change is cheap (one sealed frame per member) and is what makes
     // a fresh device converge without a manual sync button.
     if (peers.length > 0) {
+      // A new picture of the room: whoever refused before may have changed, and
+      // a member that just arrived has never been asked.
+      this.refusedServers.clear();
       this.background(this.requestCatchup());
       // The roster chain is not in the ops log (§5.6), so a member that missed
       // the owner's one-shot epoch broadcast kept a one-device roster forever.
       // Ask the room for a newer head on every presence change; the answer is
       // owner-signed, so who serves it does not matter.
       void this.requestRoster().catch(() => {
+        /* the next presence change asks again */
+      });
+      // The baseline reset is not in the ops log either, and its authorisation
+      // is what a device that was offline cannot derive: the DATA converges
+      // (the baseline waits in the restore's outbox), the `reset` op does not
+      // travel a second time on its own. So ask, exactly like the roster head —
+      // the answer is a signed op the receiver re-verifies, so who answers does
+      // not matter, and a re-delivery is `stale`.
+      void this.requestReset().catch(() => {
         /* the next presence change asks again */
       });
       // And push what we have: a peer appearing is the first moment a send can
@@ -1155,23 +1290,29 @@ export class SyncEngine {
         request.cursors,
         this.now(),
       );
-      await this.admitPeer(request.deviceId);
+      await this.admitPeer(request.deviceId, envelope.from);
     }
 
     // Our own coverage is known exactly, and it must be on the ladder: the
     // high-water map only ever holds PEERS (we never receive our own audit), so
     // without this seed the lowest covering member could never be elected and
     // every request would fall through to the liveness fallback.
+    // The identity here is the CONNECTION's, because `presence` and the
+    // `highWater` marks a peer mails us are both in connectionIds. On a shared
+    // wire that is the wire's id, not the one this engine minted (see
+    // `SocketLike.connId`); using the minted one put us off the ladder and the
+    // room silently never answered.
+    const self = this.relayConnId;
     const highWater = new Map(this.highWater);
-    if (this.connId !== null) {
-      highWater.set(this.connId, {
+    if (self !== null) {
+      highWater.set(self, {
         ...room.cursorIn,
         [this.deviceId]: room.nextAuthorSeq - 1,
       });
     }
 
     const ladder = responderLadder(this.presence, highWater, request.cursors);
-    const rank = this.connId === null ? -1 : ladder.indexOf(this.connId);
+    const rank = self === null ? -1 : ladder.indexOf(self);
 
     if (rank === 0) {
       await this.serveRequest(request, envelope.from);
@@ -1188,7 +1329,7 @@ export class SyncEngine {
     // Nobody is known to cover the request. High-water marks only arrive with
     // the audit (~5 min), so a fresh connection has none and a spec-literal
     // election would deadlock. The lowest OTHER connection tries immediately.
-    if (lowestOther(this.presence, envelope.from) === this.connId) {
+    if (lowestOther(this.presence, envelope.from) === self) {
       await this.serveRequest(request, envelope.from);
     }
   }
@@ -1264,14 +1405,29 @@ export class SyncEngine {
         // STOP minting into a room nobody will read (§6.7 step 3). The UI
         // surfaces "re-pair with the owner"; the honest state is that this
         // device's edits are stranded until it does.
-        this.setStatus("attention");
+        this.setStatus("attention", "rotation");
         this.onRepairNeeded?.();
       }
       return;
     }
 
+    if (body.type === "roster-challenge") {
+      await this.handleRosterChallenge(envelope, body);
+      return;
+    }
+
+    if (body.type === "roster-claim") {
+      await this.handleRosterClaim(envelope, body);
+      return;
+    }
+
     if (body.type === "roster-request") {
       await this.answerRosterRequest(envelope, body);
+      return;
+    }
+
+    if (body.type === "reset-request") {
+      await this.answerResetRequest(envelope, body);
       return;
     }
 
@@ -1286,8 +1442,8 @@ export class SyncEngine {
    * Ask the room for a roster chain head newer than ours.
    *
    * The gap this closes is measured in the UI: a device that joins gets the
-   * QR's epoch-1 anchor, and the owner's `admitPeer` mints epoch 2 and
-   * BROADCASTS it once. Control ops are not in the ops log (§5.6), so a member
+   * QR's epoch-1 anchor, and the owner's `admitPeer` — after the peer answers a
+   * challenge with a signed claim — mints the next epoch and BROADCASTS it once. Control ops are not in the ops log (§5.6), so a member
    * that was not connected at that instant kept a roster naming only the owner —
    * "DEVICES ON THIS SHELF (1)" with itself missing — for as long as it stayed
    * open. Asking on every presence change is one small sealed frame and makes
@@ -1304,6 +1460,39 @@ export class SyncEngine {
     });
   }
 
+  /**
+   * Ask the room for a baseline reset newer than the one we hold.
+   *
+   * `baselineAt: 0` when we have none, which is the whole case this exists for:
+   * a restore happened while this device was offline, so it adopted the rows
+   * (they arrive as ordinary ops) and never saw the authorisation. Best-effort
+   * by design — a room where nobody who was online still exists cannot answer,
+   * and no protocol can invent a signature it never received.
+   */
+  async requestReset(): Promise<boolean> {
+    const room = await this.currentRoom();
+    if (!room || this.peers.length === 0) return false;
+    return this.sendEnvelope("control", {
+      type: "reset-request",
+      baselineAt: room.reset?.at ?? 0,
+    });
+  }
+
+  /** Answer a peer's baseline request with our record, if it is newer. */
+  private async answerResetRequest(envelope: Envelope, body: Record<string, unknown>): Promise<void> {
+    const from = envelope.from;
+    if (typeof from !== "string") return;
+    const room = await this.currentRoom();
+    if (!room) return;
+    const theirs = typeof body.baselineAt === "number" ? body.baselineAt : 0;
+    const op = resetRecordOp(room);
+    if (op === null) return;
+    // Nothing to say when the asker is already at or past ours: this is what
+    // stops two peers trading the same record on every presence change.
+    if (op.baselineAt <= theirs) return;
+    await this.sendEnvelope("control", { type: "control-op", op }, from);
+  }
+
   /** Answer a peer's roster request with our head, if it is newer than theirs. */
   private async answerRosterRequest(envelope: Envelope, body: Record<string, unknown>): Promise<void> {
     const from = envelope.from;
@@ -1311,13 +1500,16 @@ export class SyncEngine {
     const room = await this.currentRoom();
     if (!room) return;
     const theirEpoch = typeof body.epoch === "number" ? body.epoch : 1;
-    const head = (room.rosterChain ?? []).reduce<{ epoch: number; members: RosterMember[]; sig: string } | null>(
+    const head = (room.rosterChain ?? []).reduce<{ epoch: number; signer: string; members: RosterMember[]; sig: string } | null>(
       (best, entry) => (best === null || entry.epoch > best.epoch ? entry : best),
       null,
     ) ?? room.rosterAnchor ?? null;
     if (head === null || head.epoch <= theirEpoch) return;
-    const signer = room.rosterAnchor?.members.find((member) => member.role === "owner")?.deviceId;
-    if (signer === undefined) return;
+    // The signer is RECORDED with the epoch, not inferred. A manager-signed head
+    // rebuilt with the owner's deviceId would fail verification on every peer,
+    // because the signature input binds the signer's id (§5.10).
+    const signer = head.signer;
+    if (typeof signer !== "string" || signer === "") return;
     await this.sendEnvelope(
       "control",
       {
@@ -1329,18 +1521,25 @@ export class SyncEngine {
   }
 
   /**
-   * The owner's half of "the roster grows by signature" (§6.7, `rooms.ts`).
+   * The issuing half of "the roster grows by signature" (§6.7, §5.10).
    *
-   * Called when a peer authenticates contact. A peer cannot add itself — that
-   * stopgap let a revoked device re-admit itself — so the owner mints epoch + 1
-   * and broadcasts it. Being automatic is deliberate: possession of the room key
-   * is already the membership credential, and revocation is key rotation, so
-   * this changes no access; it only lets the ack rule wait for the peer.
+   * Called when a peer authenticates contact. Until roster v2 this minted an
+   * epoch naming the peer immediately, which was safe only because the roster
+   * carried no keys: there was nothing to check, so possession of the room key
+   * was the whole membership credential. A member with a `pub` changes that — a
+   * key is an identity, and writing one the wire merely ASSERTED would let the
+   * first peer to claim id X pick X's key forever, relay included.
+   *
+   * So this asks instead: a nonce over the `control` envelope, answered by a
+   * `roster-claim` signed with the key the peer is offering (`handleRosterClaim`
+   * below). Being automatic on authenticated contact is still deliberate —
+   * admission changes no access, it only lets the ack rule wait for the peer —
+   * but only the owner or a manager may issue it.
    *
    * Failures are swallowed. A roster that cannot be extended must not take the
    * connection down with it.
    */
-  private async admitPeer(peerDeviceId: string): Promise<void> {
+  private async admitPeer(peerDeviceId: string, from?: string): Promise<void> {
     try {
       const room = await this.currentRoom();
       if (!room) return;
@@ -1351,18 +1550,120 @@ export class SyncEngine {
       if (room.roster.some((member) => member.deviceId === peerDeviceId)) return;
 
       const keys = await getDeviceKeys(this.db);
-      const result = await admitDevice(room.roomId, peerDeviceId, {
+      if (!canMintRoster(room, keys, this.deviceId)) return;
+
+      const nonce = mintRosterNonce((bytes) => crypto.getRandomValues(new Uint8Array(bytes)));
+      this.issueChallenge(nonce, peerDeviceId);
+      await this.sendEnvelope(
+        "control",
+        { type: "roster-challenge", roomId: room.roomId, nonce },
+        from,
+      );
+    } catch {
+      /* see the doc comment: never fatal */
+    }
+  }
+
+  /** Remember one issued challenge, pruning expired entries and enforcing the
+   *  cap. Insertion order is age order, so the first key is the oldest. */
+  private issueChallenge(nonce: string, deviceId: string): void {
+    const now = this.now();
+    for (const [key, value] of this.rosterChallenges) {
+      if (now - value.at > ROSTER_CHALLENGE_TTL) this.rosterChallenges.delete(key);
+    }
+    while (this.rosterChallenges.size >= ROSTER_CHALLENGE_CAP) {
+      const oldest = this.rosterChallenges.keys().next().value;
+      if (oldest === undefined) break;
+      this.rosterChallenges.delete(oldest);
+    }
+    this.rosterChallenges.set(nonce, { deviceId, at: now });
+  }
+
+  /**
+   * Answer a challenge with a claim signed by this device's own key.
+   *
+   * The claim is a proof of possession, not a request: it says "id + key, and I
+   * can sign with the key". Whether that id gets on the roster is the issuer's
+   * decision, made in `admitDevice`.
+   */
+  private async handleRosterChallenge(envelope: Envelope, body: Record<string, unknown>): Promise<void> {
+    if (typeof body.nonce !== "string" || body.nonce === "" || body.nonce.length > 200) return;
+    if (body.roomId !== this.roomId) return;
+    const from = envelope.from;
+    if (typeof from !== "string") return;
+    const room = await this.currentRoom();
+    if (!room || room.rotationPending !== undefined) return;
+
+    const keys = await getDeviceKeys(this.db);
+    // The name this device calls itself, signed into the claim: it is how a new
+    // device stops being "3f2a91c0" in the owner's device list the moment it is
+    // admitted, with no extra round trip and nothing the socket can forge.
+    const claim = await mintRosterClaim(
+      room,
+      keys,
+      this.deviceId,
+      body.nonce,
+      await getDeviceName(this.db),
+    );
+    await this.sendEnvelope("control", { type: "roster-claim", claim }, from);
+  }
+
+  /**
+   * Spend a challenge and, if the proof holds, admit the claimant.
+   *
+   * Order is the security: the nonce must be one WE issued, to THIS device, and
+   * still inside its TTL — otherwise a removed device could replay its old
+   * signed claim and walk back onto the list. The nonce is deleted before the
+   * signature is checked, so a failed attempt burns it too: a claim is
+   * single-use whatever its verdict.
+   *
+   * The signature is verified against the key the claim CARRIES. That is the
+   * point — it proves the sender holds that key — and `admitDevice` refuses to
+   * substitute it for an id already on the roster (`key-mismatch`).
+   */
+  private async handleRosterClaim(envelope: Envelope, body: Record<string, unknown>): Promise<void> {
+    const claim = readRosterClaim(body.claim);
+    if (claim === null) return;
+    if (claim.roomId !== this.roomId) return;
+
+    const challenge = this.rosterChallenges.get(claim.nonce);
+    if (challenge === undefined) return;
+    this.rosterChallenges.delete(claim.nonce);
+    if (challenge.deviceId !== claim.deviceId) return;
+    if (this.now() - challenge.at > ROSTER_CHALLENGE_TTL) return;
+
+    const room = await this.currentRoom();
+    if (!room || room.rotationPending !== undefined) return;
+    if (!(await verifyRosterClaim(claim))) return;
+
+    // The live connection's deviceId is recorded from sealed bodies; a claim
+    // that names somebody else than the connection it arrived on is refused.
+    // This is what stops an admitted peer from answering a challenge issued for
+    // a DIFFERENT peer's id with its own (valid) key.
+    if (envelope.from !== undefined) {
+      const connDevice = this.deviceIdOf(envelope.from);
+      if (connDevice !== null && connDevice !== claim.deviceId) return;
+    }
+
+    const keys = await getDeviceKeys(this.db);
+    const result = await admitDevice(
+      room.roomId,
+      {
+        deviceId: claim.deviceId,
+        pub: claim.pub,
+        // The claimant named itself in a SIGNED claim, so the owner can copy it
+        // into the epoch without trusting anything it saw on the socket.
+        ...(claim.name === undefined ? {} : { name: claim.name }),
+      },
+      {
         db: this.db,
         getDeviceId: async () => this.deviceId,
         keys,
         now: () => this.now(),
-      });
-      if (result.ok) {
-        await this.sendEnvelope("control", { type: "control-op", op: result.op });
-      }
-    } catch {
-      /* see the doc comment: never fatal */
-    }
+      },
+    );
+    if (!result.ok) return;
+    await this.sendEnvelope("control", { type: "control-op", op: result.op });
   }
 
   // ── Blobs (§6.6, §15.4) ──────────────────────────────────────────────────
@@ -1471,7 +1772,7 @@ export class SyncEngine {
     this.blobTimers.delete(requestId);
   }
 
-  private async handleCatchupReply(_envelope: Envelope, body: unknown): Promise<void> {
+  private async handleCatchupReply(envelope: Envelope, body: unknown): Promise<void> {
     if (!isRecord(body)) return;
     const reply = body as unknown as CatchupReplyBody;
     if (typeof reply.requestId !== "string") return;
@@ -1491,7 +1792,23 @@ export class SyncEngine {
     }
     if (result === "contradiction") {
       this.clearCatchupTimeout(reply.requestId);
+      // Two responders disagreeing about the same range is a notice the user
+      // must see; it is not a rotation, but it is not a missing-history gap
+      // either, so the notice stays null and the generic sentence holds.
       this.setStatus("attention");
+      return;
+    }
+    if (result === "gap") {
+      // The responder answered honestly and could not cover the range. That is a
+      // fact about ONE peer, not a verdict on the room: the request fanned out
+      // to every member precisely because any single one may be behind. Nothing
+      // is adopted and no cursor moves, so the room must not claim `synced`; it
+      // asks the remaining peers instead, and `requestCatchup` reaches
+      // `attention` only when none of them are left.
+      this.collectors.delete(reply.requestId);
+      this.clearCatchupTimeout(reply.requestId);
+      if (typeof envelope.from === "string") this.refusedServers.add(envelope.from);
+      this.background(this.requestCatchup());
       return;
     }
     if (result !== "end") {
@@ -1513,7 +1830,30 @@ export class SyncEngine {
         collector.responderCursors,
         this.now(),
       );
-      await this.admitPeer(responderDevice);
+      await this.admitPeer(responderDevice, envelope.from);
+    }
+
+    // Adopt the snapshot BEFORE the ops. It is the base the tail sits on: the
+    // ops in this reply are everything above the snapshot's cutoffs, so applying
+    // them first would race the base and could win a row comparison it should
+    // have lost — the snapshot's copy is older, but it is also the only copy of
+    // everything below the cutoff.
+    const snapshotJson = collector.snapshotJson;
+    if (snapshotJson !== null) {
+      const room = await this.currentRoom();
+      if (!room) return;
+      const accepted = await acceptSnapshot(this.db, room, snapshotJson);
+      if (!accepted.ok) {
+        // Not a lost chunk to retry: the responder's own state is unusable —
+        // corrupt, built under a roster this device is not pinned to, or for
+        // another room. Nothing is adopted, no cursor moves over it, and the
+        // badge says `attention` rather than claiming a `synced` that the digest
+        // exists to prevent.
+        this.collectors.delete(reply.requestId);
+        this.clearCatchupTimeout(reply.requestId);
+        this.setStatus("attention");
+        return;
+      }
     }
 
     // Adopt the ops. `admitRemoteOp` is the one reducer entry point, so this
@@ -1531,6 +1871,11 @@ export class SyncEngine {
       // "nobody else is here" transition. A completed collector left in the map
       // made both of those read as if history were still streaming in.
       this.collectors.delete(reply.requestId);
+      // §15.11's precondition, and the only place in this class that can state
+      // it: a verified end digest AND a clear SETTLE. Blob GC may run after this
+      // and must not before — deleting a blob a peer is still missing cannot be
+      // undone by any later message.
+      this.onCatchupComplete?.();
       if (this.collectors.size === 0) this.setStatus("synced");
     }, SETTLE);
     unref(settleTimer);
@@ -1554,7 +1899,7 @@ export class SyncEngine {
       await touchPeer(this.db, this.roomId, deviceId, this.now());
       // Adoption proof #3 of three (§6.6): the audit's high-water marks.
       await recordPeerCursors(this.db, this.roomId, deviceId, marks, this.now());
-      await this.admitPeer(deviceId);
+      await this.admitPeer(deviceId, envelope.from);
     }
 
     if (typeof body.digest !== "string") return;
@@ -1562,8 +1907,8 @@ export class SyncEngine {
     if (!room) return;
 
     const mine = {
-      digest: await localAuditDigest(this.db, room.roomId),
-      highWater: { ...room.cursorIn, [this.deviceId]: room.nextAuthorSeq - 1 },
+      digest: await localAuditDigest(this.db, room, this.deviceId),
+      highWater: adoptedByAuthor(room, this.deviceId),
     };
     const action = auditMismatchAction(mine, { digest: body.digest, highWater: marks });
 

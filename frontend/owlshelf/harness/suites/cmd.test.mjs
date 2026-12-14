@@ -791,5 +791,244 @@ export default {
         });
       },
     },
+
+    // ── audit 2026-12-14 ───────────────────────────────────────────────────
+    {
+      // #1: the rotation rule is a property of the DESTINATION too. An op
+      // minted into a room whose owner has rotated away is unreadable by
+      // everyone, and the guard at the top of the command only covered the room
+      // the item came FROM.
+      name: "a cross-room move into a rotated destination is refused",
+      async run() {
+        await withDb(async (db) => {
+          await seedRoom(db, { roomId: ROOM_A });
+          await seedRoom(db, { roomId: ROOM_B, rotationPending: 2 });
+          const opts = options();
+          const created = await executeCommand(
+            db,
+            {
+              cmdId: "c1",
+              roomId: ROOM_A,
+              kind: "putItem",
+              locationId: "loc-a",
+              item: { name: "Dune" },
+            },
+            opts,
+          );
+
+          await assertRejectsWith(
+            () =>
+              executeCommand(
+                db,
+                {
+                  cmdId: "move",
+                  roomId: ROOM_A,
+                  kind: "moveItem",
+                  itemId: created.rowId,
+                  destination: { roomId: ROOM_B, locationId: "loc-b" },
+                },
+                opts,
+              ),
+            (error) => error instanceof CommandError && error.code === "validation",
+            "validation error",
+          );
+
+          assertEqual((await db.items.get(created.rowId)).deletedAt, null, "the source row is live");
+          assertEqual(await db.items.count(), 1, "no destination row");
+          assertEqual(await db.outbox.count(), 1, "only the original put is queued");
+          const roomB = await db.meta.get(`room:${ROOM_B}`);
+          assertEqual(roomB.nextAuthorSeq, 1, "the destination counter did not move");
+        });
+      },
+    },
+    {
+      // #2: `files` is keyed by `[roomId+hash]` and blob demand is issued by
+      // that pair, so a destination row naming bytes this device does not hold
+      // is permanently unrenderable — nothing in the destination room can ever
+      // answer for the hash once the source row is tombstoned.
+      name: "a cross-room move whose image bytes are absent is refused and writes nothing",
+      async run() {
+        await withDb(async (db) => {
+          await seedRoom(db, { roomId: ROOM_A });
+          await seedRoom(db, { roomId: ROOM_B });
+          const opts = options();
+          const created = await executeCommand(
+            db,
+            {
+              cmdId: "c1",
+              roomId: ROOM_A,
+              kind: "putItem",
+              locationId: "loc-a",
+              item: { name: "Dune", imageUrl: "idb://never-downloaded" },
+            },
+            opts,
+          );
+
+          await assertRejectsWith(
+            () =>
+              executeCommand(
+                db,
+                {
+                  cmdId: "move",
+                  roomId: ROOM_A,
+                  kind: "moveItem",
+                  itemId: created.rowId,
+                  destination: { roomId: ROOM_B, locationId: "loc-b" },
+                },
+                opts,
+              ),
+            (error) => error instanceof CommandError && error.code === "validation",
+            "validation error",
+          );
+
+          assertEqual((await db.items.get(created.rowId)).deletedAt, null, "the source row is live");
+          assertEqual(await db.items.count(), 1, "no destination row");
+          assertEqual(await db.outbox.count(), 1, "no destination op was queued");
+          assertEqual(await db.files.count(), 0, "no phantom file row");
+          const roomB = await db.meta.get(`room:${ROOM_B}`);
+          assertEqual(roomB.nextAuthorSeq, 1, "the destination counter did not move");
+        });
+      },
+    },
+    {
+      // #3: the reducer cannot know which shelf rows a peer holds, so OWNERSHIP
+      // is a mint-side rule. A shelf id from another room is a cross-room
+      // placement that nothing downstream would ever catch.
+      name: "an item cannot be filed on another room's shelf",
+      async run() {
+        await withDb(async (db) => {
+          await seedRoom(db, { roomId: ROOM_A });
+          await seedRoom(db, { roomId: ROOM_B });
+          await db.locations.put({
+            id: "loc-b",
+            profileId: ROOM_B,
+            name: "Theirs",
+            deletedAt: null,
+          });
+
+          await assertRejectsWith(
+            () =>
+              executeCommand(
+                db,
+                {
+                  cmdId: "c1",
+                  roomId: ROOM_A,
+                  kind: "putItem",
+                  locationId: "loc-b",
+                  item: { name: "Dune" },
+                },
+                options(),
+              ),
+            (error) => error instanceof CommandError && error.code === "validation",
+            "validation error",
+          );
+          assertEqual(await db.items.count(), 0, "nothing filed");
+          assertEqual(await db.ops.count(), 0, "nothing minted");
+
+          // A shelf that is not on this device AT ALL is allowed: the shelf's
+          // own op may simply not have arrived yet (the ownership-only rule).
+          const ack = await executeCommand(
+            db,
+            {
+              cmdId: "c2",
+              roomId: ROOM_A,
+              kind: "putItem",
+              locationId: "loc-later",
+              item: { name: "Dune" },
+            },
+            options(),
+          );
+          assertEqual((await db.items.get(ack.rowId)).locationId, "loc-later", "filed");
+        });
+      },
+    },
+    {
+      name: "an item cannot be put or moved onto a deleted shelf",
+      async run() {
+        await withDb(async (db) => {
+          await seedRoom(db);
+          await db.locations.put({
+            id: "loc-gone",
+            profileId: ROOM_A,
+            name: "Gone",
+            deletedAt: 1234,
+          });
+
+          await assertRejectsWith(
+            () =>
+              executeCommand(
+                db,
+                {
+                  cmdId: "c1",
+                  roomId: ROOM_A,
+                  kind: "putItem",
+                  locationId: "loc-gone",
+                  item: { name: "Dune" },
+                },
+                options(),
+              ),
+            (error) => error instanceof CommandError && error.code === "validation",
+            "validation error",
+          );
+
+          const opts = options();
+          const created = await executeCommand(
+            db,
+            { cmdId: "c2", roomId: ROOM_A, kind: "putItem", locationId: "loc-1", item: { name: "Dune" } },
+            opts,
+          );
+          await assertRejectsWith(
+            () =>
+              executeCommand(
+                db,
+                {
+                  cmdId: "c3",
+                  roomId: ROOM_A,
+                  kind: "moveItem",
+                  itemId: created.rowId,
+                  destination: { roomId: ROOM_A, locationId: "loc-gone" },
+                },
+                opts,
+              ),
+            (error) => error instanceof CommandError && error.code === "validation",
+            "validation error",
+          );
+          assertEqual((await db.items.get(created.rowId)).locationId, "loc-1", "it did not move");
+        });
+      },
+    },
+    {
+      // #4: the dialog promises "all items inside will be permanently deleted",
+      // and a tab-side pre-scan cannot see an item that commits between the scan
+      // and the command. So the cascade is ONE transaction, in the worker.
+      name: "deleteLocation tombstones its live items in the same transaction",
+      async run() {
+        await withDb(async (db) => {
+          await seedRoom(db);
+          await db.locations.put({ id: "loc-1", profileId: ROOM_A, name: "A", deletedAt: null });
+          await db.locations.put({ id: "loc-2", profileId: ROOM_A, name: "B", deletedAt: null });
+          await db.items.put({ id: "i1", profileId: ROOM_A, locationId: "loc-1", name: "One", deletedAt: null });
+          await db.items.put({ id: "i2", profileId: ROOM_A, locationId: "loc-1", name: "Two", deletedAt: null });
+          await db.items.put({ id: "i3", profileId: ROOM_A, locationId: "loc-1", name: "Old", deletedAt: 5 });
+          await db.items.put({ id: "i4", profileId: ROOM_A, locationId: "loc-2", name: "Other", deletedAt: null });
+
+          const ack = await executeCommand(
+            db,
+            { cmdId: "c1", roomId: ROOM_A, kind: "deleteLocation", locationId: "loc-1" },
+            options(),
+          );
+
+          assertEqual(ack.rowId, "loc-1", "the ack names the location");
+          assertEqual(ack.opIds.length, 3, "two live items and the location");
+          assertEqual(typeof (await db.items.get("i1")).deletedAt, "number", "i1 tombstoned");
+          assertEqual(typeof (await db.items.get("i2")).deletedAt, "number", "i2 tombstoned");
+          assertEqual((await db.items.get("i3")).deletedAt, 5, "an existing tombstone is left alone");
+          assertEqual((await db.items.get("i4")).deletedAt, null, "another shelf's item is untouched");
+          assertEqual(typeof (await db.locations.get("loc-1")).deletedAt, "number", "the location is gone");
+          assertEqual((await db.locations.get("loc-2")).deletedAt, null, "the other location is not");
+          assertEqual(await db.ops.count(), 3, "one op per row, no duplicates");
+        });
+      },
+    },
   ],
 };

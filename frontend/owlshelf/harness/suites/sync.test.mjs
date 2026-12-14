@@ -16,17 +16,23 @@ import {
   backoffDelay,
   closeAction,
   isLoopbackUrl,
+  resolveDefaultRelayUrl,
 } from "../../src/lib/sync.ts";
-import { RESPONDER_SUPPRESS } from "../../src/lib/catchup.ts";
+import { RESPONDER_SUPPRESS, SETTLE, serveCatchup } from "../../src/lib/catchup.ts";
 import { NEGATIVE_SEQ } from "../../src/lib/blob.ts";
 import { localAuditDigest } from "../../src/lib/audit.ts";
 import { bytesToB64, open, seal } from "../../src/lib/envelope.ts";
 import { sha256Hex } from "../../src/lib/hash.ts";
 import { getDeviceKeys } from "../../src/lib/keys.ts";
 import { mintEpoch } from "../../src/lib/roster.ts";
+import { readRoom, writeRoom } from "../../src/lib/roomMeta.ts";
+import { createRoom } from "../../src/lib/rooms.ts";
+import { compactRoom } from "../../src/lib/snapshot.ts";
+import { executeCommand } from "../../src/lib/cmd.ts";
+import { endDigest } from "../../src/lib/canonical.ts";
 import { assert, assertDeepEqual, assertEqual } from "../lib/assert.mjs";
-import { withDb } from "../lib/db.mjs";
-import { DEVICE_A, DEVICE_B, ROOM_A, ROOM_KEY, makeOp, seedRoom } from "../lib/fixtures.mjs";
+import { disposeDb, freshDb, withDb } from "../lib/db.mjs";
+import { DEVICE_A, DEVICE_B, ROOM_A, ROOM_KEY, fixedUuid, makeOp, pubFor, seedRoom } from "../lib/fixtures.mjs";
 
 const RELAY = "ws://relay.test/room-a";
 const NOW = 1_000_000_000;
@@ -695,11 +701,18 @@ export default {
           sockets[0].deliver({ type: "presence", members: ["conn-9"] });
           await tick();
 
+          // Two asks now, both "do you have something newer than mine": the
+          // roster head, and (7a) the baseline reset — the two control ops the
+          // room can re-serve, because both are idempotent and signed.
           const asks = sockets[0].sent.filter((frame) => frame.kind === "control");
-          assertEqual(asks.length, 1, "one roster request");
-          const body = await open(ROOM_KEY, asks[0]);
-          assertEqual(body.type, "roster-request", "its shape");
-          assertEqual(body.epoch, 1, "naming the head it already has");
+          assertEqual(asks.length, 2, "one roster request and one baseline request");
+          const bodies = await Promise.all(asks.map((frame) => open(ROOM_KEY, frame)));
+          const roster = bodies.find((body) => body.type === "roster-request");
+          assert(roster, "the roster ask is there");
+          assertEqual(roster.epoch, 1, "naming the head it already has");
+          const baseline = bodies.find((body) => body.type === "reset-request");
+          assert(baseline, "and the baseline ask");
+          assertEqual(baseline.baselineAt, 0, "naming the baseline it does not have");
         });
       },
     },
@@ -708,13 +721,21 @@ export default {
       async run() {
         await withDb(async (db) => {
           const keys = await getDeviceKeys(db);
-          const anchor = await mintEpoch(ROOM_A, DEVICE_A, keys.priv, 1, [
-            { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-          ]);
-          const two = await mintEpoch(ROOM_A, DEVICE_A, keys.priv, 2, [
-            { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-            { deviceId: DEVICE_B, role: "member", addedAt: 1 },
-          ]);
+          const anchor = await mintEpoch(
+            ROOM_A,
+            { deviceId: DEVICE_A, pub: keys.pub, priv: keys.priv },
+            1,
+            [{ deviceId: DEVICE_A, pub: keys.pub, role: "owner", addedAt: 0 }],
+          );
+          const two = await mintEpoch(
+            ROOM_A,
+            { deviceId: DEVICE_A, pub: keys.pub, priv: keys.priv },
+            2,
+            [
+              { deviceId: DEVICE_A, pub: keys.pub, role: "owner", addedAt: 0 },
+              { deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "writer", addedAt: 1 },
+            ],
+          );
           await seedRoom(db, {
             relayUrl: RELAY,
             ownerPub: keys.pub,
@@ -921,8 +942,8 @@ export default {
           await seedRoom(db, {
             relayUrl: RELAY,
             roster: [
-              { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-              { deviceId: DEVICE_B, role: "member", addedAt: 0 },
+              { deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 },
+              { deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "writer", addedAt: 0 },
             ],
             lastSeen: { [DEVICE_B]: NOW },
           });
@@ -961,8 +982,8 @@ export default {
           await seedRoom(db, {
             relayUrl: RELAY,
             roster: [
-              { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-              { deviceId: DEVICE_B, role: "member", addedAt: 0 },
+              { deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 },
+              { deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "writer", addedAt: 0 },
             ],
             lastSeen: { [DEVICE_B]: NOW },
           });
@@ -999,8 +1020,8 @@ export default {
           await seedRoom(db, {
             relayUrl: RELAY,
             roster: [
-              { deviceId: DEVICE_A, role: "owner", addedAt: 0 },
-              { deviceId: DEVICE_B, role: "member", addedAt: 0 },
+              { deviceId: DEVICE_A, pub: pubFor(DEVICE_A), role: "owner", addedAt: 0 },
+              { deviceId: DEVICE_B, pub: pubFor(DEVICE_B), role: "writer", addedAt: 0 },
             ],
             lastSeen: { [DEVICE_B]: NOW },
           });
@@ -1118,7 +1139,43 @@ export default {
       },
     },
     {
-      name: "sendAudit seals high-water, counts, and a digest",
+      name: "a release build with no VITE_RELAY_URL has NO default relay",
+      async run() {
+        // The shipping bug this pins: the localhost dev relay was the
+        // unconditional fallback, so a production bundle with no env var
+        // inlined `ws://localhost:8000/ws` into every phone and the engine spent
+        // its retry ladder dialling the device itself. A release must have no
+        // fallback at all; an unpaired room then stays local, which is the
+        // plan's own rule.
+        assertEqual(
+          resolveDefaultRelayUrl({ DEV: false }),
+          null,
+          "release + unconfigured = no relay, not localhost",
+        );
+        assertEqual(
+          resolveDefaultRelayUrl({ DEV: false, VITE_RELAY_URL: "wss://relay.example/ws" }),
+          "wss://relay.example/ws",
+          "release + configured = the operator's URL",
+        );
+        assertEqual(
+          resolveDefaultRelayUrl({ DEV: false, VITE_RELAY_URL: "" }),
+          null,
+          "an empty build arg is not a relay",
+        );
+        assertEqual(
+          resolveDefaultRelayUrl({ DEV: true }),
+          "ws://localhost:8000/ws",
+          "`npm run dev` still finds the local relay with no configuration",
+        );
+        assertEqual(
+          resolveDefaultRelayUrl(undefined),
+          "ws://localhost:8000/ws",
+          "no env at all is not a release — Node and the harness keep the dev relay",
+        );
+      },
+    },
+    {
+      name: "sendAudit seals the adopted map and a digest",
       async run() {
         await withDb(async (db) => {
           await seedRoom(db, { relayUrl: RELAY, nextAuthorSeq: 3 });
@@ -1136,7 +1193,10 @@ export default {
 
           const body = await open(ROOM_KEY, frame);
           assertEqual(body.highWater[DEVICE_A], 2, "own nextAuthorSeq - 1");
-          assertEqual(body.counts[DEVICE_A], 2, "two ops authored");
+          // The old `counts` field counted stored ops; it is gone, because the
+          // digest's log-shaped half is now the ADOPTED depth — the same map —
+          // and compaction makes a stored-op count differ between healthy peers.
+          assertEqual(body.counts, undefined, "no second log-shaped field to disagree with");
           assertEqual(typeof body.digest, "string", "digest present");
           assertEqual(body.digest.length, 64, "sha256 hex");
         });
@@ -1154,8 +1214,8 @@ export default {
           sockets[0].open();
           await tick();
 
-          const digest = await localAuditDigest(db, ROOM_A);
-          const audit = { highWater: { [DEVICE_A]: 1 }, counts: { [DEVICE_A]: 1 }, digest };
+          const digest = await localAuditDigest(db, await readRoom(db, ROOM_A), DEVICE_A);
+          const audit = { highWater: { [DEVICE_A]: 1 }, digest };
           const envelope = await seal(ROOM_KEY, ROOM_A, 1, "audit", audit);
           sockets[0].deliver({ ...envelope, from: "conn-9" });
           await tick();
@@ -1371,6 +1431,290 @@ export default {
           assertEqual(engine.collector(requestId), undefined, "the broken collector is dropped");
           const after = sockets[0].sent.filter((f) => f.kind === "catchup-request").length;
           assert(after > before, "a fresh catch-up was requested");
+        });
+      },
+    },
+    {
+      name: "a served snapshot is adopted as the base, and completion is reported once",
+      async run() {
+        // The serving half, end to end through the engine. The source room is
+        // COMPACTED and PRUNED, so its reply only makes sense as "snapshot, then
+        // the ops above its cutoff" — and the target starts with the room record
+        // and no rows, which is the state of a device that joined afterwards.
+        const source = await freshDb();
+        const target = await freshDb();
+        try {
+          const { room } = await createRoom(
+            { relayUrl: null, name: "Served", type: "personal", avatarEmoji: "📦" },
+            { db: source, getDeviceId: async () => DEVICE_A },
+          );
+          const uuid = fixedUuid("serve");
+          const opts = { deviceId: DEVICE_A, now: () => NOW, uuid };
+          const location = await executeCommand(
+            source,
+            {
+              cmdId: "serve-1",
+              roomId: room.roomId,
+              kind: "putLocation",
+              location: { name: "Shelf A", icon: "📦", description: "" },
+            },
+            opts,
+          );
+          const item = await executeCommand(
+            source,
+            {
+              cmdId: "serve-2",
+              roomId: room.roomId,
+              kind: "putItem",
+              locationId: location.rowId,
+              item: {
+                name: "First",
+                subtitle: "",
+                description: "",
+                stock: 1,
+                tags: [],
+                category: "Books",
+                itemType: "book",
+                condition: 3,
+              },
+            },
+            opts,
+          );
+          await executeCommand(
+            source,
+            {
+              cmdId: "serve-3",
+              roomId: room.roomId,
+              kind: "putItem",
+              locationId: location.rowId,
+              item: {
+                id: item.rowId,
+                name: "Second",
+                subtitle: "",
+                description: "",
+                stock: 1,
+                tags: [],
+                category: "Books",
+                itemType: "book",
+                condition: 3,
+              },
+            },
+            opts,
+          );
+          await source.outbox.toCollection().modify({ state: "acked" });
+          const compacted = await compactRoom(source, room.roomId, {
+            tailOps: 1,
+            now: () => NOW,
+            force: true,
+          });
+          assertEqual(compacted.pruned, true, "the source really did prune");
+          const live = await readRoom(source, room.roomId);
+          const reply = await serveCatchup(
+            source,
+            live,
+            { requestId: "req-fixed", cursors: {}, deviceId: DEVICE_B },
+            { deviceId: DEVICE_A },
+          );
+          assert(reply[0].snapshot !== undefined, "the reply leads with a snapshot");
+
+          // The target: same room, no rows, and the engine as DEVICE_B.
+          await writeRoom(target, { ...live, relayUrl: RELAY, cursorIn: {}, nextAuthorSeq: 1 });
+          const settled = [];
+          const { engine, sockets } = makeEngine(target, {
+            roomId: room.roomId,
+            deviceId: DEVICE_B,
+            randomUUID: () => "req-fixed",
+            onCatchupComplete: () => settled.push("complete"),
+            // A REAL clock: `isComplete` compares `endAt` against it, and the
+            // suite's frozen `NOW` would make SETTLE unreachable by design.
+            now: () => Date.now(),
+          });
+          await engine.start();
+          sockets[0].open();
+          await tick();
+          sockets[0].deliver({ type: "presence", members: ["conn-9"] });
+          await tick();
+          const requestId = await engine.requestCatchup();
+          assertEqual(requestId, "req-fixed", "the settled request id");
+
+          for (const body of reply) {
+            sockets[0].deliver({
+              ...(await seal(live.roomKey, live.roomId, live.keyGen, "catchup-reply", body)),
+              from: "conn-9",
+            });
+            await tick();
+          }
+
+          // The snapshot materialised the prefix and the tail applied on top, in
+          // that order: the row's name is the tail's, and nothing else exists.
+          assertEqual(await target.locations.count(), 1, "the location came from the snapshot");
+          const rows = await target.items.toArray();
+          assertEqual(rows.length, 1, "one item, not two");
+          assertEqual(rows[0].name, "Second", "and the tail op renamed it");
+          assertEqual(
+            (await readRoom(target, room.roomId)).cursorIn[DEVICE_A],
+            compacted.covered + compacted.tail,
+            "the cursor moved with the rows: past the cutoff, then past the tail",
+          );
+
+          // §15.11's gate is a verified digest AND a clear SETTLE, so the hook
+          // fires only after the window — not when the end marker arrives.
+          assertEqual(settled.length, 0, "no completion claim inside SETTLE");
+          await tick(SETTLE + 100);
+          assertEqual(settled.length, 1, "exactly one completion, after SETTLE");
+          assertEqual(engine.currentStatus, "synced", "and the room is synced");
+          engine.stop();
+        } finally {
+          await disposeDb(source);
+          await disposeDb(target);
+        }
+      },
+    },
+    {
+      name: "a peer that cannot cover the range puts the room in attention, not synced",
+      async run() {
+        // The 7b prerequisite, end to end: a responder that pruned its early
+        // history answers with `lowWater` above what we need. Nothing may be
+        // adopted and the badge must stop claiming `synced` — "waiting-peer"
+        // would be a worse lie, because no retry against that peer can succeed.
+        await withDb(async (db) => {
+          await seedRoom(db, { relayUrl: RELAY, cursorIn: { [DEVICE_B]: 3 } });
+          // A constant request id, so the presence-triggered request and this
+          // one are the SAME collector: otherwise the automatic one is still in
+          // flight and the room is legitimately `syncing`, not `attention`.
+          const { engine, sockets, statuses } = makeEngine(db, {
+            randomUUID: () => "req-fixed",
+          });
+          await engine.start();
+          sockets[0].open();
+          await tick();
+          sockets[0].deliver({ type: "presence", members: ["conn-9"] });
+          await tick();
+
+          const requestId = await engine.requestCatchup();
+          assert(typeof requestId === "string", "a request was made");
+
+          sockets[0].deliver({
+            ...(await seal(ROOM_KEY, ROOM_A, 1, "catchup-reply", {
+              requestId,
+              chunkNo: 0,
+              ops: [],
+              end: {
+                count: 0,
+                digest: await endDigest([]),
+                lowWater: { [DEVICE_B]: 5 },
+                responderCursors: { [DEVICE_B]: 9 },
+                deviceId: DEVICE_B,
+              },
+            })),
+            from: "conn-9",
+          });
+          await tick();
+
+          assertEqual(engine.collector(requestId), undefined, "the unusable collector is dropped");
+          assertEqual(engine.currentStatus, "attention", `status: ${statuses.join(",")}`);
+          assertEqual(
+            await db.ops.where("roomId").equals(ROOM_A).count(),
+            0,
+            "nothing was adopted from a range with a hole in it",
+          );
+          // And no cursor moved over the hole: the room still needs 4.
+          assertEqual((await readRoom(db, ROOM_A)).cursorIn[DEVICE_B] ?? 0, 3, "cursor unchanged");
+        });
+      },
+    },
+    {
+      name: "a refusal asks the NEXT peer instead of ending the round",
+      async run() {
+        // The fan-out is the whole point: one peer's truncated history says
+        // nothing about the peer beside it. Dropping the round on the first
+        // refusal would report a stuck room that another member could have
+        // repaired.
+        await withDb(async (db) => {
+          await seedRoom(db, { relayUrl: RELAY, cursorIn: { [DEVICE_B]: 3 } });
+          const { engine, sockets } = makeEngine(db, {
+            randomUUID: (() => {
+              let n = 0;
+              return () => `req-${++n}`;
+            })(),
+          });
+          await engine.start();
+          sockets[0].open();
+          await tick();
+          sockets[0].deliver({ type: "presence", members: ["conn-1", "conn-2"] });
+          await tick();
+
+          const sent = () => sockets[0].sent.filter((f) => f.kind === "catchup-request");
+          assertEqual(sent().length, 2, "the first request fanned out to both peers");
+
+          // The request id is sealed inside the frame, so find the collector
+          // from the known uuid sequence rather than guessing which call was it.
+          const requestId = ["req-1", "req-2", "req-3", "req-4", "req-5"].find(
+            (id) => engine.collector(id) !== undefined,
+          );
+          assert(requestId !== undefined, "the presence-triggered request is in flight");
+          sockets[0].deliver({
+            ...(await seal(ROOM_KEY, ROOM_A, 1, "catchup-reply", {
+              requestId,
+              chunkNo: 0,
+              ops: [],
+              end: {
+                count: 0,
+                digest: await endDigest([]),
+                lowWater: { [DEVICE_B]: 5 },
+                responderCursors: { [DEVICE_B]: 9 },
+                deviceId: DEVICE_B,
+              },
+            })),
+            from: "conn-1",
+          });
+          await tick();
+
+          const after = sent();
+          assert(after.length > 2, "a fresh request went out");
+          const retry = after.filter((frame) => frame.to === "conn-2");
+          assert(retry.length >= 1, "and it went to the peer that has not refused");
+          assertEqual(engine.currentStatus, "syncing", "the round is still open, not concluded");
+        });
+      },
+    },
+    {
+      name: "a presence change retries the peers that refused",
+      async run() {
+        await withDb(async (db) => {
+          await seedRoom(db, { relayUrl: RELAY, cursorIn: { [DEVICE_B]: 3 } });
+          const { engine, sockets } = makeEngine(db, { randomUUID: () => "req-fixed" });
+          await engine.start();
+          sockets[0].open();
+          await tick();
+          sockets[0].deliver({ type: "presence", members: ["conn-9"] });
+          await tick();
+
+          sockets[0].deliver({
+            ...(await seal(ROOM_KEY, ROOM_A, 1, "catchup-reply", {
+              requestId: "req-fixed",
+              chunkNo: 0,
+              ops: [],
+              end: {
+                count: 0,
+                digest: await endDigest([]),
+                lowWater: { [DEVICE_B]: 5 },
+                responderCursors: { [DEVICE_B]: 9 },
+                deviceId: DEVICE_B,
+              },
+            })),
+            from: "conn-9",
+          });
+          await tick();
+          assertEqual(engine.currentStatus, "attention", "nobody left to ask");
+
+          const before = sockets[0].sent.filter((f) => f.kind === "catchup-request").length;
+          // The same member, a new presence frame: its state may have changed
+          // (a restore, a reload), so it is asked again rather than written off.
+          sockets[0].deliver({ type: "presence", members: ["conn-9"] });
+          await tick();
+          const after = sockets[0].sent.filter((f) => f.kind === "catchup-request").length;
+          assert(after > before, "the refuser is retried on presence");
         });
       },
     },

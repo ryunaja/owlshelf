@@ -21,6 +21,7 @@ import json
 import time
 
 from app.relay.constants import RelayConfig
+from app.relay.protocol import frame_bytes
 from app.relay.registry import EgressBucket
 from tests.conftest import base_config, envelope
 
@@ -122,6 +123,37 @@ async def _admitted(registry, conn_id: str, ip: str):
     return conn
 
 
+class TestEgressBytes:
+    """§10.1 states every budget in BYTES. `len(str)` counts characters."""
+
+    def test_the_unit_is_utf8_bytes_not_characters(self):
+        assert len("é€") == 2, "two characters"
+        assert frame_bytes("é€") == 5, "but five bytes on the wire"
+
+    async def test_a_frame_is_charged_by_its_byte_length(self):
+        # The relay's own frames are ASCII today (`encode()` escapes non-ASCII),
+        # so only a synthetic frame can tell bytes from characters: 200 `€` are
+        # 255 characters with the prefix and 855 bytes. Charging the characters
+        # would fit a 300-byte budget and deliver a frame twice its size.
+        raw = '{"v":1,"roomId":"room-a","keyGen":1,"kind":"op","body":"' + "€" * 200 + '"}'
+        assert len(raw) < 300 < frame_bytes(raw), "the two units disagree"
+
+        cfg = base_config(room_egress_burst=300, room_egress_refill_bps=0)
+        from app.relay.registry import RoomRegistry
+
+        registry = RoomRegistry(cfg)
+        await _admitted(registry, "11111111-1111-1111-1111-111111111111", "10.0.0.1")
+        b = await _admitted(registry, "22222222-2222-2222-2222-222222222222", "10.0.0.2")
+
+        # `_deliver` takes the frame's byte length as a parameter so a fan-out
+        # measures it once; this is the number `route` passes it.
+        await registry._deliver(b, raw, time.monotonic(), "a" * 64, frame_bytes(raw))
+
+        assert b.queue.qsize() == 0, "a 855-byte frame cannot fit a 300-byte burst"
+        assert registry.dropped["room-budget"] == 1, "shed as an over-budget frame"
+        assert registry.shed_bytes == frame_bytes(raw), "and counted in bytes"
+
+
 class TestShedding:
     async def test_a_budget_breach_sheds_and_never_disconnects(self):
         cfg = base_config(room_egress_burst=10, room_egress_refill_bps=0)
@@ -219,6 +251,29 @@ class TestChurnBan:
         assert registry.reserve("198.51.100.7") is None
         await asyncio.sleep(0.08)
         assert registry.reserve("198.51.100.7") is not None
+
+    async def test_the_sweep_prunes_expired_bans_and_stale_refusals(self):
+        # Both maps are keyed by a client-supplied IP and were only cleaned by
+        # the next event for that same IP, so an address that never came back
+        # stayed forever (audit 2026-12-14, gaps). `reap` is the existing sweep.
+        cfg = base_config(ip_churn_threshold=100, ip_churn_window=5.0, ip_churn_ban_seconds=1.0)
+        from app.relay.registry import RoomRegistry
+
+        registry = RoomRegistry(cfg)
+        now = time.monotonic()
+        registry.note_refusal("198.51.100.9")
+        registry.banned_until["203.0.113.9"] = now + 0.5
+
+        registry.reap(now=now + 10)
+        assert "198.51.100.9" not in registry.refusals, "a refusal older than the window is gone"
+        assert "203.0.113.9" not in registry.banned_until, "an expired ban is gone"
+
+        # A live ban and a live stamp survive the same sweep.
+        registry.note_refusal("198.51.100.10")
+        registry.banned_until["203.0.113.10"] = now + 60
+        registry.reap(now=now)
+        assert "198.51.100.10" in registry.refusals
+        assert "203.0.113.10" in registry.banned_until
 
 
 class TestMetricsText:

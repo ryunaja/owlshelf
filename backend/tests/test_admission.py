@@ -332,7 +332,7 @@ class TestDiagnostics:
         assert admitted[0].ip == "127.0.0.1"
 
 
-# ── Concurrent handshakes (G1 — backend/RELAY-GAPS.md) ───────────────────────
+# ── Concurrent handshakes (G1 — backend/README.md ledger) ─────────────────────
 
 
 async def _first_frame(ws, timeout: float = 0.75):

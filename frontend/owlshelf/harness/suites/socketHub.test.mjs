@@ -167,6 +167,28 @@ export default {
       },
     },
     {
+      name: "a room on a shared wire reports the CONNECTION's id, not its own",
+      async run() {
+        const { hub, wires } = makeHub();
+        const a = hub.socketFactory(RELAY);
+        const b = hub.socketFactory(RELAY);
+        a.send(hello("room-a", HASH_A));
+        assertEqual(a.connId, "conn-room-a", "the primary room is its own hello");
+        b.send(hello("room-b", HASH_B));
+        wires[0].open();
+        await tick();
+
+        // The relay never sees room-b's hello: it adopts room-b on room-a's
+        // connection, so presence names `conn-room-a` for both. An engine that
+        // kept its own minted id would find itself absent from its own room and
+        // would never be elected to answer a catch-up request — a shelf that
+        // pairs, lists both devices, and silently sends nothing.
+        assertEqual(b.connId, "conn-room-a", "the joined room answers to the wire");
+        assertEqual(a.connId, "conn-room-a", "and the primary is unchanged");
+        hub.stop();
+      },
+    },
+    {
       name: "a room whose hello arrives while the wire is dialling joins after it",
       async run() {
         const { hub, wires } = makeHub();

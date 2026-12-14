@@ -7,6 +7,18 @@
  * Treat the payload as a secret: it contains the room key in the clear, which
  * is equally true of the real QR fragment.
  *
+ * ── What an imported room is NOT ──────────────────────────────────────────
+ *
+ * The write is deliberately partial: an imported room has no `ownerPub`, no
+ * `rosterAnchor`, no `rosterEpoch` and no `rosterChain`, because the payload
+ * carries none. It decrypts and seals envelopes, so ops converge, and that is the
+ * whole purpose of the seam. It cannot be re-shared, re-paired, rotated or
+ * rehomed: each of those verifies a signed epoch against a pinned owner key, and
+ * there is no key here to pin. `repairRoom` will mint a SELF-signed anchor naming
+ * this device — correct for a legacy room this device created, wrong as a way to
+ * "fix" an import, because it claims a room whose owner is somebody else. A real
+ * join is `joinRoom`'s QR, which pins the owner's anchor before writing anything.
+ *
  * ── Why this is a lib module and not a dev one ────────────────────────────
  *
  * `importRoom` WRITES: a `room:` meta row and a `profiles` row, in one
@@ -22,6 +34,8 @@
 
 import { CommandError } from "./cmd";
 import { roomKeyBytes } from "./envelope";
+import { getDeviceKeys } from "./keys";
+import { isPublicKey } from "./roster";
 import { readRoom, writeRoom } from "./roomMeta";
 import type { OwlshelfDB } from "./db";
 import type { Room, RosterMember } from "./stores";
@@ -131,9 +145,20 @@ export async function importRoom(
 
   const deviceId = await getDeviceId();
   const now = Date.now();
+  const keys = await getDeviceKeys(db);
+  // Nothing here is signed, so the copied list is bookkeeping at best — this
+  // path exists so two dev origins can decrypt each other. Members that would
+  // not survive roster v2's shape check are dropped rather than carried into a
+  // record no later epoch could ever be compared against, and the importing
+  // device adds itself with its own key (roster v2 requires one).
   const exportedRoster = Array.isArray(raw.roster) ? (raw.roster as RosterMember[]) : [];
-  const roster = exportedRoster.filter((m) => m.deviceId !== deviceId);
-  roster.push({ deviceId, role: "member", addedAt: now });
+  const roster = exportedRoster.filter(
+    (m) =>
+      m.deviceId !== deviceId &&
+      isPublicKey(m.pub) &&
+      (m.role === "owner" || m.role === "manager" || m.role === "writer" || m.role === "reader"),
+  );
+  roster.push({ deviceId, pub: keys.pub, role: "writer", addedAt: now });
 
   const profileRaw = (raw.profile ?? {}) as Record<string, unknown>;
   const room: Room = {

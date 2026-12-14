@@ -244,6 +244,27 @@ export default {
       },
     },
     {
+      name: "health: a gap names the remedy, and a rotation names its own",
+      async run() {
+        // `attention` has two causes and they need different advice. A user told
+        // "pending notice — open it" about missing history hunts for a dialog
+        // that does not exist; the gap's remedy is a backup or an invite.
+        const gap = healthOf("attention", null, [], true, true, "gap");
+        assertEqual(gap.label, "Missing history", "the gap says what it is");
+        assert(gap.detail.includes("backup"), "and names the backup path");
+        assert(gap.detail.includes("invite"), "and the re-pair path");
+        assertEqual(gap.trouble, null, "no close code to quote");
+
+        const rotation = healthOf("attention", null, [], true, true, "rotation");
+        assert(rotation.detail.includes("invite"), "a rotation asks for a fresh invite");
+        assert(!rotation.detail.includes("backup"), "and does not send them to a backup");
+
+        const vague = healthOf("attention", null, [], true, true);
+        assertEqual(vague.label, "Needs attention", "an unknown cause keeps the old word");
+        assert(vague.detail.includes("pending notice"), "and the old sentence");
+      },
+    },
+    {
       name: "health: a rotation is reported as such, never as a network problem",
       async run() {
         const health = healthOf("attention", { code: 4404, reason: "generation" }, [], true);

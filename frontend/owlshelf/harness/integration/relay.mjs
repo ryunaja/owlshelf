@@ -4,7 +4,7 @@
  * `harness/lib/relay.mjs` is an in-memory fake: it proves the engine's
  * behaviour, not that the engine and the relay agree on the wire. §5.3's gap is
  * exactly that — the wire is verified twice, independently, against two
- * readings of §15.4, which is how the divergences in `owlshelf-code-vs-plan.md`
+ * readings of §15.4, which is how the divergences in `docs/archive/owlshelf-code-vs-plan.md`
  * §1 went unnoticed.
  *
  * So this spawns `backend/main.py` as a child process, on a free port, with the

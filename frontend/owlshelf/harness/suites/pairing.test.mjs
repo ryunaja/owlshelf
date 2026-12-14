@@ -41,7 +41,7 @@ import { mintEpoch, verifyEpoch } from "../../src/lib/roster.ts";
 import { readRoom, writeRoom } from "../../src/lib/roomMeta.ts";
 import { assert, assertEqual } from "../lib/assert.mjs";
 import { withDb } from "../lib/db.mjs";
-import { DEVICE_A, DEVICE_B } from "../lib/fixtures.mjs";
+import { DEVICE_A, DEVICE_B, pubFor } from "../lib/fixtures.mjs";
 
 /** A host bound to one database and one device identity. */
 function makeHost(db, deviceId) {
@@ -78,13 +78,23 @@ function refusal(reply) {
 }
 
 /** Add a member by signing the next epoch, the way `admitDevice` does. */
-async function addMember(db, roomId, deviceId) {
+async function addMember(db, roomId, deviceId, options = {}) {
   const keys = await getDeviceKeys(db);
   const room = await readRoom(db, roomId);
-  const epoch = await mintEpoch(roomId, DEVICE_A, keys.priv, (room.rosterEpoch ?? 1) + 1, [
-    ...room.roster,
-    { deviceId, role: "member", addedAt: 1 },
-  ]);
+  const epoch = await mintEpoch(
+    roomId,
+    { deviceId: DEVICE_A, pub: keys.pub, priv: keys.priv },
+    (room.rosterEpoch ?? 1) + 1,
+    [
+      ...room.roster,
+      {
+        deviceId,
+        pub: options.pub ?? pubFor(deviceId),
+        role: options.role ?? "writer",
+        addedAt: 1,
+      },
+    ],
+  );
   const staged = await readRoom(db, roomId);
   staged.roster = epoch.members;
   staged.rosterEpoch = epoch.epoch;
@@ -279,7 +289,7 @@ export default {
       async run() {
         const generic = "That did not work. Ask for a fresh invite and try again.";
         const reasons = Object.keys(MINT_REJECT_COPY);
-        assertEqual(reasons.length, 8, "copy for every mint reason");
+        assertEqual(reasons.length, 9, "copy for every mint reason");
         for (const reason of reasons) {
           const copy = describePairingFailure(reason);
           assertEqual(copy, MINT_REJECT_COPY[reason], `copy for ${reason}`);
@@ -398,12 +408,36 @@ export default {
             const stale = await joiner.handle({ id: 4, kind: "pairing-adopt", text: fragment });
             assertEqual(refusal(stale), "same-generation", "stale code refused");
 
-            // A different owner key, well-formed enough to parse.
+            // A different owner key in `o` alone. Roster v2 makes the fragment
+            // self-consistent: `o` must equal the anchor's owner row, so a code
+            // whose halves disagree never reaches the owner comparison.
             const otherKey = bytesToB64url(new Uint8Array(32).fill(9));
-            const changed = await joiner.handle({
+            const inconsistent = await joiner.handle({
               id: 5,
               kind: "pairing-adopt",
               text: withParam(fragment, "o", otherKey),
+            });
+            assertEqual(refusal(inconsistent), "bad-anchor", "a fragment that disagrees with itself");
+
+            // Both halves swapped: consistent, well-formed, and somebody else's
+            // room. THIS is the case the owner comparison exists for.
+            const parsed = parseJoinFragment(fragment);
+            assertEqual(parsed.ok, true, "the fixture fragment parses");
+            const swappedAnchor = bytesToB64url(
+              new TextEncoder().encode(
+                JSON.stringify({
+                  epoch: 1,
+                  members: parsed.fragment.anchor.members.map((member) =>
+                    member.role === "owner" ? { ...member, pub: otherKey } : member,
+                  ),
+                  sig: parsed.fragment.anchor.sig,
+                }),
+              ),
+            );
+            const changed = await joiner.handle({
+              id: 51,
+              kind: "pairing-adopt",
+              text: withParam(withParam(fragment, "o", otherKey), "s", swappedAnchor),
             });
             assertEqual(refusal(changed), "owner-changed", "owner swap refused");
 
@@ -683,6 +717,151 @@ export default {
             (await readRoom(db, roomId)).relayUrl,
             "ws://elsewhere.test/ws",
             "accepting moves the room",
+          );
+        });
+      },
+    },
+    {
+      name: "a manager may hand out an invite; a writer and a stranger may not",
+      async run() {
+        await withDb(async (db) => {
+          const hostA = makeHost(db, DEVICE_A);
+          const roomId = await createShelf(hostA);
+
+          // The manager's roster row must carry the key THIS store holds, or it
+          // is not the device the row names and `canMintRoster` refuses it.
+          const storeKeys = await getDeviceKeys(db);
+          await addMember(db, roomId, DEVICE_B, { role: "manager", pub: storeKeys.pub });
+          await addMember(db, roomId, "dev-writer");
+
+          const owner = value(await hostA.handle({ id: 2, kind: "pairing-mint", roomId }));
+          assertEqual(owner.ok, true, "the owner mints");
+          assert(parseJoinFragment(owner.fragment).ok, "and the fragment parses");
+
+          const hostB = makeHost(db, DEVICE_B);
+          const manager = value(await hostB.handle({ id: 2, kind: "pairing-mint", roomId }));
+          assertEqual(manager.ok, true, "a manager mints the same invite");
+          const asManager = parseJoinFragment(manager.fragment);
+          assertEqual(asManager.ok, true, "the manager's fragment parses too");
+          assertEqual(
+            asManager.fragment.anchor.members.find((member) => member.role === "owner").deviceId,
+            DEVICE_A,
+            "and it still carries the OWNER's anchor: a manager signs nothing here",
+          );
+          assertEqual(
+            asManager.fragment.roomKey,
+            parseJoinFragment(owner.fragment).fragment.roomKey,
+            "the same room key — the invite is transport, not authority",
+          );
+
+          // A writer holds the key and still may not enlarge the roster.
+          const hostWriter = makeHost(db, "dev-writer");
+          assertEqual(
+            refusal(await hostWriter.handle({ id: 2, kind: "pairing-mint", roomId })),
+            "mint-not-authorized",
+            "a writer cannot invite",
+          );
+          const hostStranger = makeHost(db, "dev-stranger");
+          assertEqual(
+            refusal(await hostStranger.handle({ id: 2, kind: "pairing-mint", roomId })),
+            "mint-not-authorized",
+            "and neither can a device that is not on the shelf",
+          );
+        });
+      },
+    },
+    {
+      name: "role and name reach the roster through the worker, and refusals are values",
+      async run() {
+        await withDb(async (db) => {
+          const host = makeHost(db, DEVICE_A);
+          const roomId = await createShelf(host);
+          await addMember(db, roomId, DEVICE_B);
+          const before = await readRoom(db, roomId);
+
+          // A role change: one epoch, and the row says so afterwards.
+          const rerole = value(
+            await host.handle({
+              id: 2,
+              kind: "pairing-role",
+              roomId,
+              deviceId: DEVICE_B,
+              role: "reader",
+            }),
+          );
+          assertEqual(rerole.ok, true, "the owner changes a role");
+          const afterRole = await readRoom(db, roomId);
+          assertEqual(
+            afterRole.roster.find((member) => member.deviceId === DEVICE_B).role,
+            "reader",
+            "the roster carries the new role",
+          );
+          assertEqual(afterRole.rosterEpoch, (before.rosterEpoch ?? 1) + 1, "one epoch forward");
+
+          // A rename: same mechanism, a different field.
+          const named = value(
+            await host.handle({
+              id: 3,
+              kind: "pairing-rename",
+              roomId,
+              deviceId: DEVICE_B,
+              name: "  Ben's   tablet ",
+            }),
+          );
+          assertEqual(named.ok, true, "the owner names the device");
+          assertEqual(
+            (await readRoom(db, roomId)).roster.find((member) => member.deviceId === DEVICE_B).name,
+            "Ben's tablet",
+            "normalized, and in the signed roster",
+          );
+
+          // The refusals a dialog can actually hit, each as a named reason.
+          assertEqual(
+            refusal(
+              await host.handle({
+                id: 4,
+                kind: "pairing-role",
+                roomId,
+                deviceId: DEVICE_A,
+                role: "writer",
+              }),
+            ),
+            "cannot-remove-the-owner",
+            "the owner row is not editable from this path",
+          );
+          assertEqual(
+            refusal(
+              await host.handle({
+                id: 5,
+                kind: "pairing-rename",
+                roomId,
+                deviceId: DEVICE_B,
+                name: "   ",
+              }),
+            ),
+            "not-authorized",
+            "an empty name is refused, never stored",
+          );
+
+          // A device that is not on the roster cannot rename anyone.
+          const strangerHost = makeHost(db, "dev-stranger");
+          assertEqual(
+            refusal(
+              await strangerHost.handle({
+                id: 6,
+                kind: "pairing-rename",
+                roomId,
+                deviceId: DEVICE_B,
+                name: "hijacked",
+              }),
+            ),
+            "not-authorized",
+            "a non-member may not rename a member",
+          );
+          assertEqual(
+            (await readRoom(db, roomId)).roster.find((member) => member.deviceId === DEVICE_B).name,
+            "Ben's tablet",
+            "and nothing was written",
           );
         });
       },

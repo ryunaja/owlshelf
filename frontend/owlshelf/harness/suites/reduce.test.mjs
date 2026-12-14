@@ -252,6 +252,65 @@ export default {
       },
     },
     {
+      // #7 (audit 2026-12-14): `admitRemoteOp` takes a `now` seam, and the HLC
+      // receive honoured it while the quarantine stamp read Date.now() — so the
+      // one path that most needs to be reproducible under test was the only one
+      // that was not.
+      name: "a quarantine stamp uses the injected clock",
+      async run() {
+        await withDb(async (db) => {
+          await seedRoom(db);
+          const outcome = await admitRemoteOp(
+            db,
+            makeOp({ opId: "u", authorSeq: 1, type: "upsert" }),
+            { now: () => WALL },
+          );
+          assertEqual(outcome.status, "quarantined", "quarantined");
+          const record = await db.quarantine.get([ROOM_A, DEVICE_A, 1]);
+          assertEqual(record.receivedAt, WALL, "the injected clock, not Date.now()");
+        });
+      },
+    },
+    {
+      // #8: a fractional seq is not a slot in the integer sequence at all, so it
+      // is `bad-seq` whatever else is wrong with the op. The old order filed it
+      // as `bad-type`, under a key the cursor can never step over.
+      name: "a bad sequence is classified bad-seq even when the type is unknown too",
+      async run() {
+        await withDb(async (db) => {
+          await seedRoom(db);
+          const outcome = await admitRemoteOp(
+            db,
+            makeOp({ opId: "x", authorSeq: 1.5, type: "upsert" }),
+            { now: () => WALL },
+          );
+          assertEqual(outcome.status, "quarantined", "quarantined");
+          assertEqual(outcome.reason, "bad-seq", "the sequence is what is malformed");
+          assertEqual(await db.pending.count(), 0, "not buffered");
+          assertEqual(await db.items.count(), 0, "nothing materialized");
+        });
+      },
+    },
+    {
+      // `type in TYPE_RANK` is true for every Object.prototype key, so
+      // `type: "toString"` used to slip past the allowlist, rank as a put and
+      // write a winner key no parser can read.
+      name: "a prototype key is not an op type",
+      async run() {
+        await withDb(async (db) => {
+          await seedRoom(db);
+          const outcome = await admitRemoteOp(
+            db,
+            makeOp({ opId: "p", authorSeq: 1, type: "toString" }),
+            { now: () => WALL },
+          );
+          assertEqual(outcome.status, "quarantined", "quarantined");
+          assertEqual(outcome.reason, "bad-type", "reason");
+          assertEqual(await db.items.count(), 0, "nothing materialized");
+        });
+      },
+    },
+    {
       name: "a cross-room rowId is a probe, not an edit (P0-7)",
       async run() {
         await withDb(async (db) => {

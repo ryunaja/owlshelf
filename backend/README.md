@@ -51,7 +51,7 @@ cloudflared shares the relay's network namespace, so **every peer address is
 loopback**. That is why the relay is told `RELAY_TOPOLOGY=tunnel` in
 `compose.yaml`: without it, every user would share the `127.0.0.1` bucket and
 `CONNS_PER_IP=3` would cap the *whole relay* at three sockets, with a bare
-`1013` as the only symptom. This was gap G2 in `RELAY-GAPS.md`.
+`1013` as the only symptom. This was gap G2 (see the ledger above).
 
 | Where the peer address comes from | `RELAY_TOPOLOGY` |
 | --- | --- |
@@ -200,18 +200,36 @@ nothing like the file says.
 
 ## Not yet built
 
-- The paid mailbox, license tokens, `REVOKED_TOKENS_FILE` + SIGHUP reload
-  (§15.18) — step 7, deliberately absent so the relay does not imply it
-  authorizes anything.
+- The mailbox and licence tokens — `LICENSE_VERIFY_PUBKEY`, `REVOKED_TOKENS_FILE` + SIGHUP
+  reload (§15.18). Deliberately absent so the relay cannot imply it authorises anything, and
+  out of the free release being shipped: the paid half is 7c-B, which nobody has started.
 - **Measured** capacity numbers. §11's model is still a model; Gate G replaces it
   with `/metrics` scraped under load (10 connections in one room, egress under
   the governor, shed frames recovered by durable catch-up).
 
+## The review ledger (G1–G7)
+
+The relay was audited against the plan in one pass and the seven gaps it found were closed
+in the same pass. Every pinning test is a normal test — the suite has **zero xfails**. The
+full fix narratives (what the defect looked like on the wire, what landed, which deviation
+from the fix plan was taken and why) are in
+[`docs/archive/backend-RELAY-GAPS.md`](../docs/archive/backend-RELAY-GAPS.md); this table is
+the part you need to not re-open one.
+
+| ID | Sev | What was wrong | Pinned by |
+| --- | --- | --- | --- |
+| G1 | **P0** | Admission caps were TOCTOU: checked before the ~8 s handshake `await`, never rechecked — a storm overshoots between observe and record | `test_admission.py::TestReservationLedger` |
+| G2 | **P0** | The mandated tunnel topology put EVERY user in one 3-socket per-IP bucket (cloudflared makes every peer loopback) | `test_forwarded_ip.py` |
+| G3 | P1 | §10.1's always-on abuse controls absent: no room egress budget, no global governor, no per-IP churn ban, no shedding | `test_load_controls.py` |
+| G4 | P1 | O1–O4 ops absent: no `relay.toml`, no `/metrics`, no JSON/rotated logs, no compose unit, errors swallowed | `test_ops.py`, `test_logging.py` |
+| G5 | P1 | No `moved` redirect, so a hostname change is a silent outage | `test_ops.py::TestMoved` |
+| G6 | P2 | §9 said 2 MB/**s** and §10.1 2 MB/**min** for the same budget; the code followed §9 silently | `docs/archive/owlshelf-code-vs-plan.md` §7.6 |
+| G7 | P2 | The runtime `requirements.txt` shipped pytest et al. while this README claimed otherwise | `test_dependencies.py` (AST-checked) |
+
 ## Gate G status
 
-`RELAY-GAPS.md` is the original ledger and fix plan. All seven gaps (G1–G7) are
-closed and every pinning test is a normal test — the suite has **zero xfails**.
-What remains is measurement, not code:
+Closing a gap means the defect cannot recur; it does not mean the capacity model has been
+measured. What remains is measurement, not code:
 
 - four distinct IP buckets through a **real** Cloudflare tunnel (asserted against
   a loopback proxy in tests);
@@ -219,9 +237,11 @@ What remains is measurement, not code:
 - a reconnect storm against the reservation ledger.
 
 Until those run, §11's capacity numbers and Gate G itself are unproven, and
-`owlshelf-code-vs-plan.md` §5.-1 keeps step 5 at "Gate G not passed".
+[`docs/archive/owlshelf-code-vs-plan.md`](../docs/archive/owlshelf-code-vs-plan.md) §5.-1
+keeps step 5 at "Gate G not passed".
 
-`owlshelf-gate-backlog.md` is the full register: every gate clause that no local
-run can close, with the environment it needs, the procedure, and the pass
-criteria. The three items above are `RW-G5`–`RW-G7` there, `RW-G8` is the
-capacity measurement they feed, and the browser half of Gate G is `RW-G1`–`RW-G4`.
+[`docs/archive/owlshelf-gate-backlog.md`](../docs/archive/owlshelf-gate-backlog.md) is the full
+register: every gate clause that no local run can close, with the environment it needs, the
+procedure, and the pass criteria. The three items above are `RW-G5`–`RW-G7` there, `RW-G8` is
+the capacity measurement they feed, and the browser half of Gate G is `RW-G1`–`RW-G4`.
+[`../owlshelf-sync.md`](../owlshelf-sync.md) §5.2 is the one-line index of all of them.

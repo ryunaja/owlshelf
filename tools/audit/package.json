@@ -1,0 +1,14 @@
+{
+  "name": "owlshelf-audit-harness",
+"private": true,
+"type": "module",
+"description": "Executed verification for the Dexie migration + peer sync plan: round-3/4 audit checks + the v1→v2 migration smoke.",
+"scripts": {
+  "audit": "node run-all.mjs",
+  "migrate-smoke": "node migration-smoke.mjs"
+},
+  "dependencies": {
+    "dexie": "4.4.7",
+    "fake-indexeddb": "^6.2.8"
+  }
+}

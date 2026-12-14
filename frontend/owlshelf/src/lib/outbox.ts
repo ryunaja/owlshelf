@@ -172,13 +172,18 @@ export async function evaluateAcks(
   roomId: string,
   now: number,
 ): Promise<string[]> {
-  const room = await readRoom(db, roomId);
-  if (!room) return [];
-
-  const entries = await unackedOutbox(db, roomId);
   const flipped: string[] = [];
 
+  // Both reads are INSIDE the write transaction. Reading them outside it meant
+  // the decision ran on a snapshot that the commit no longer matched — benign
+  // for the ack itself (acking is monotonic), but the write puts back the WHOLE
+  // entry from that snapshot, so a concurrent `noteAttempt` could lose its
+  // increment (audit 2026-12-14, gaps).
   await db.transaction("rw", db.outbox, db.meta, async () => {
+    const room = await readRoom(db, roomId);
+    if (!room) return;
+
+    const entries = await unackedOutbox(db, roomId);
     for (const entry of entries) {
       if (!decideAck(entry, room, now).acked) continue;
       await db.outbox.put({ ...entry, state: "acked" });

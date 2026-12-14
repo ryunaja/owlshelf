@@ -5,8 +5,8 @@
 landed" below. `pytest` runs **zero xfails** (285 passed, 2026-11-24 re-run). Gate G itself is still
 unproven: closing a gap means the defect cannot recur, not that the capacity model
 has been measured.
-**Scope:** `backend/` vs `owlshelf-sync-plan.md` §9–§11, §13, §15.4, §15.18. Companion to
-`owlshelf-code-vs-plan.md` §5.8 / §7.6 / §7.7.
+**Scope:** `backend/` vs `docs/archive/owlshelf-sync-plan.md` §9–§11, §13, §15.4, §15.18. Companion to
+`docs/archive/owlshelf-code-vs-plan.md` §5.8 / §7.6 / §7.7.
 **Evidence standard:** per plan §13, a claim is proven only by execution. G1 and G2 were
 reproduced against a live uvicorn server with real `websockets` frames on 2026-11-24; the
 outputs are quoted below. G3–G7 are settled by reading the source: the specified component
@@ -21,7 +21,7 @@ does not exist.
 | G3 | P1 | §10.1 always-on abuse controls absent: per-room aggregate budget, global egress governor, per-IP churn throttle, message shedding | §10.1 | G | `tests/test_load_controls.py` | **closed** — 21 checks, knobs + semantics |
 | G4 | P1 | O1–O4 ops absent: no `relay.toml`, no metrics, no JSON/rotated logs, no `compose.yaml`, errors swallowed silently | §15.18 | G | `tests/test_ops.py`, `tests/test_logging.py` | **closed** |
 | G5 | P1 | `moved` redirect absent | §15.4, §12.5 | step 7 | `tests/test_ops.py::TestMoved` | **closed** |
-| G6 | P2 | Byte-budget unit contradiction: §9 says 2 MB/**s**, §10.1 says 2 MB/**min**; code follows §9, undocumented | §9, §10.1 | doc | `owlshelf-code-vs-plan.md` §7.6 | **closed** — §10.1 amended in place |
+| G6 | P2 | Byte-budget unit contradiction: §9 says 2 MB/**s**, §10.1 says 2 MB/**min**; code follows §9, undocumented | §9, §10.1 | doc | `docs/archive/owlshelf-code-vs-plan.md` §7.6 | **closed** — §10.1 amended in place |
 | G7 | P2 | Runtime `requirements.txt` ships pytest et al.; README claims otherwise; pydantic/yaml/dotenv/httpx unused | backend README | doc | `tests/test_dependencies.py` | **closed** — AST-checked |
 
 ## What landed (2026-11-24)
@@ -45,7 +45,7 @@ does not exist.
 3. A reconnect storm against the reservation ledger (the Gate G scenario G1's
    evidence was taken from).
 
-Each is a row in `owlshelf-gate-backlog.md` (`RW-G6`, `RW-G7`, `RW-G5`) with the
+Each is a row in `docs/archive/owlshelf-gate-backlog.md` (`RW-G6`, `RW-G7`, `RW-G5`) with the
 procedure and pass criteria; that file is the register of every gate clause no
 local run can close. Two prerequisites live there too: `/metrics` still has no
 byte counters (`RW-G8` needs them as the denominator), and there is no load
@@ -222,7 +222,7 @@ registry untouched. Gate G test with a configured redirect; assert a client cann
 §9 and `constants.py:69` say ~2 MB/**s** sustained with a ~5 MB burst; §10.1 says ~2 MB/**min**.
 The code follows §9 and the token-bucket docs are written in seconds, so §10.1 is almost
 certainly the typo. **Fix:** amend §10.1 to 2 MB/s, record the derivation in
-`owlshelf-code-vs-plan.md` §7.6, and leave the constant alone. If the intent was genuinely
+`docs/archive/owlshelf-code-vs-plan.md` §7.6, and leave the constant alone. If the intent was genuinely
 per-minute, change `byte_budget_sustained` and every budget test instead — do not leave both
 sentences live.
 
@@ -246,11 +246,11 @@ scratch and run `pytest` to prove the dev file alone is sufficient.
 2. **G3 + its Gate G load test** — no §11 number is a promise until the governor is measured.
 3. **G4, G5, G6, G7** — ops, redirect, plan correction, dependency hygiene.
 4. Sign-off: `pytest` green with zero xfails for G1–G3, `npm run harness` unaffected, and
-   Gates C/D/G passed. Step 5's status in `owlshelf-code-vs-plan.md` §5.-1 changes only then.
+   Gates C/D/G passed. Step 5's status in `docs/archive/owlshelf-code-vs-plan.md` §5.-1 changes only then.
 
 ## Why the tests are strict xfails
 
-Plan §13 treats unexecuted spec as unverified, and `owlshelf-code-vs-plan.md` §0 says a gap
+Plan §13 treats unexecuted spec as unverified, and `docs/archive/owlshelf-code-vs-plan.md` §0 says a gap
 must not be closed by editing only the code or only the plan. A `strict=True` xfail keeps the
 suite green today while naming the exact defect; when the fix lands the test passes, XPASS
 fails the run, and the marker must be deleted in that same commit. The marker cannot rot into

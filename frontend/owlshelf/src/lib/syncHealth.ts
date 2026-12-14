@@ -17,7 +17,7 @@
 
 import { getWorkerClient, type WorkerClient } from "@/lib/worker/client";
 import { healthOf, type SyncHealth } from "@/lib/syncErrors";
-import type { SyncStatus } from "@/lib/sync";
+import type { SyncNotice, SyncStatus } from "@/lib/sync";
 import type { WorkerEvent } from "@/lib/worker/protocol";
 
 export interface HealthSnapshot extends SyncHealth {
@@ -28,10 +28,13 @@ export interface HealthSnapshot extends SyncHealth {
   /** Whether anyone else is in the room at all (§6.7 roster). */
   shared: boolean;
   lastClose: { code: number; reason: string } | null;
+  /** Carried from the event so the copy can name the cause (see `healthOf`). */
+  notice: SyncNotice | null;
 }
 
 const UNKNOWN: Omit<HealthSnapshot, "roomId"> = {
   status: "offline",
+  notice: null,
   peers: [],
   running: false,
   shared: true,
@@ -67,6 +70,7 @@ function snapshotOf(
   running: boolean,
   shared: boolean,
   lastClose: { code: number; reason: string } | null,
+  notice: SyncNotice | null = null,
 ): HealthSnapshot {
   return {
     roomId,
@@ -75,7 +79,8 @@ function snapshotOf(
     running,
     shared,
     lastClose,
-    ...healthOf(status, lastClose, peers, running, shared),
+    notice,
+    ...healthOf(status, lastClose, peers, running, shared, notice),
   };
 }
 
@@ -143,6 +148,7 @@ export function createSyncHealthStore(deps: SyncHealthDeps = {}): SyncHealthStor
               true,
               current?.shared ?? true,
               event.lastClose ?? current?.lastClose ?? null,
+              event.notice ?? null,
             ),
           );
         });

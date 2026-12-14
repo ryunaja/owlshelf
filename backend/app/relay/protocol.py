@@ -15,8 +15,9 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Any, Iterable
+from typing import Any
 
 from .constants import CloseCode
 
@@ -114,6 +115,23 @@ def encode(msg: dict[str, Any]) -> str:
     the default `", "`/`": "` padding is pure egress on every frame.
     """
     return json.dumps(msg, separators=(",", ":"))
+
+
+def frame_bytes(raw: str) -> int:
+    """UTF-8 length of one serialised frame. §10.1's budgets are in BYTES.
+
+    `len(raw)` counts CHARACTERS. `encode()` escapes non-ASCII into `\\uXXXX`
+    (json's default `ensure_ascii=True`), so the two agree on every frame this
+    module builds — but that is a property of the encoder's defaults, not of the
+    contract, and a budget checked in characters disagrees with the inbound side
+    (`handle_frame`, which encodes) by up to 4× the moment a frame is assembled
+    elsewhere (audit 2026-12-14 #9).
+
+    Measured once per frame, by the caller, before a fan-out: encoding the same
+    512 KB frame once per recipient would make §10.1's accounting the new
+    head-of-line bottleneck.
+    """
+    return len(raw.encode("utf-8"))
 
 
 def parse_hello(raw: str) -> Hello | None:
@@ -234,10 +252,7 @@ def validate_envelope(msg: dict[str, Any], room_id: str, key_gen: int) -> bool:
     # `to` is optional; when present it must be a string, or a targeted send
     # would silently become a broadcast (P0-5/P0-8).
     to = msg.get("to")
-    if to is not None and not isinstance(to, str):
-        return False
-
-    return True
+    return to is None or isinstance(to, str)
 
 
 def presence_frame(members: Iterable[str], room_hash: str) -> dict[str, Any]:
