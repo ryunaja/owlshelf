@@ -124,6 +124,17 @@ credentials JSON; there is no container to reconfigure:
 ### 3.3 Cloudflare settings that matter
 
 - **WebSockets must be enabled** for the relay hostname (CF → Network → WebSockets).
+- **How deep the relay hostname sits decides whether TLS works at all.**
+  Universal SSL covers the apex and exactly one wildcard level (`*.example.com`),
+  so `relay.example.com` is free but `relay.app.example.com` is not: Cloudflare
+  has no certificate to present, the handshake fails with alert 40 *before* any
+  ingress rule is evaluated, and the tunnel still reports healthy while every
+  browser sits `offline` retrying with backoff. `openssl s_client
+  -connect relay.app.example.com:443 -servername relay.app.example.com` is the
+  one-command test. Two fixes cost nothing — keep the relay one label deep, or
+  serve `/ws` on the app hostname with a `path: /ws` rule (§3.2) — and keeping a
+  two-label name requires Total TLS / Advanced Certificate Manager on the zone
+  plus a **proxied** DNS record for that hostname.
 - CF's ~100 s WS idle timeout and 125 s proxy read timeout are covered by the
   relay's 30 s app-level heartbeat (§11.2).
 - Edge deploys terminate WebSockets routinely; clients reconnect with backoff
