@@ -19,6 +19,10 @@
   --accent-hover:  #3D6349;
   --accent-light:  #EBF3EE;
 
+  --danger:        #D95E5E;   /* destructive actions (leave, remove) */
+  --danger-hover:  #C24A4A;
+  --danger-light:  #FBEDED;
+
   --border:        #D4C9B0;
   --border-card:   #E0D8C8;
   --border-dashed: #C4B89A;

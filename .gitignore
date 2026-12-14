@@ -23,6 +23,9 @@ frontend/owlshelf/coverage/
 frontend/owlshelf/.env
 frontend/owlshelf/.env.*
 
+# Audit harness ignores
+tools/audit/node_modules/
+
 # Backend ignores
 backend/__pycache__/
 backend/*.py[cod]
@@ -39,3 +42,10 @@ backend/.env
 backend/.env.*
 backend/*.db
 backend/*.sqlite3
+
+# Deployment — operator-owned config and tunnel credentials
+backend/relay.toml
+backend/cloudflared/
+# Obsolete TLS-on-origin procedure; must never be committed again
+frontend/owlshelf/origin.pem
+frontend/owlshelf/origin.key

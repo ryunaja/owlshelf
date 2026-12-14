@@ -1,6 +1,9 @@
 import { useState, useEffect, useRef } from "react";
 import { X, Plus, Minus, Tag, Upload } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { renderableImageUrl } from "@/lib/media";
+import { captureImage, type CapturedImage } from "@/lib/capture";
+import { useMediaSrc, type NewItemData } from "@/lib/hooks";
 import type { Item, ItemType, Condition } from "@/types/item";
 import { ITEM_TYPE_PRESETS, ITEM_TYPE_LABELS } from "@/types/item";
 
@@ -9,7 +12,9 @@ interface AddItemDialogProps {
   locationName: string;
   editItem?: Item | null; // if provided → edit mode
   onClose: () => void;
-  onSave?: (itemData: Partial<Item>) => void;
+  /** Awaited: the dialog closes only after the commit acks, and stays open
+   *  with the user's input when it rejects (audit 4.1.6). */
+  onSave?: (itemData: NewItemData) => Promise<void>;
 }
 
 const CONDITIONS: { value: Condition; label: string }[] = [
@@ -27,6 +32,9 @@ const PRESET_OPTIONS = ITEM_TYPE_PRESETS.map((v) => ({
 
 const CUSTOM_SENTINEL = "__custom__";
 
+/** Gate only — no hooks. The form below is keyed on the edit target, so
+ *  opening for a different item (or for "new") remounts it and every field
+ *  initialises from `editItem` instead of from a pre-fill effect. */
 export function AddItemDialog({
   open,
   locationName,
@@ -34,46 +42,57 @@ export function AddItemDialog({
   onClose,
   onSave,
 }: AddItemDialogProps) {
+  if (!open) return null;
+  return (
+    <AddItemForm
+      key={editItem?.id ?? "new"}
+      locationName={locationName}
+      editItem={editItem}
+      onClose={onClose}
+      onSave={onSave}
+    />
+  );
+}
+
+function AddItemForm({
+  locationName,
+  editItem,
+  onClose,
+  onSave,
+}: Omit<AddItemDialogProps, "open">) {
   const isEdit = !!editItem;
 
-  const [quantity, setQuantity] = useState(1);
-  const [condition, setCondition] = useState<Condition>(3);
-  const [itemType, setItemType] = useState<ItemType>("book");
-  const [customType, setCustomType] = useState("");
-  const [isCustomType, setIsCustomType] = useState(false);
-  const [category, setCategory] = useState("Uncategorized");
-  const [imageUrl, setImageUrl] = useState<string | undefined>();
+  const [quantity, setQuantity] = useState(editItem?.stock ?? 1);
+  const [condition, setCondition] = useState<Condition>(editItem?.condition ?? 3);
+  const [itemType, setItemType] = useState<ItemType>(() =>
+    editItem && !ITEM_TYPE_PRESETS.includes(editItem.itemType)
+      ? CUSTOM_SENTINEL
+      : (editItem?.itemType ?? "book"),
+  );
+  const [customType, setCustomType] = useState(() =>
+    editItem && !ITEM_TYPE_PRESETS.includes(editItem.itemType) ? editItem.itemType : "",
+  );
+  const [isCustomType, setIsCustomType] = useState(
+    () => !!editItem && !ITEM_TYPE_PRESETS.includes(editItem.itemType),
+  );
+  // Uncontrolled like the other text fields — `handleSave` reads it from the
+  // DOM, so it only needs an initial value.
+  const category = editItem?.category || "Uncategorized";
+
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [imageError, setImageError] = useState("");
+  /** A freshly captured image: the compressed bytes plus a preview URL. The
+   *  bytes go to `files` on save; the preview is revoked when replaced. */
+  const [captured, setCaptured] = useState<{ image: CapturedImage; preview: string } | null>(null);
+
+  // The row's existing reference (an `idb://` one needs resolving).
+  const existing = useMediaSrc(editItem?.imageUrl, editItem?.profileId ?? "");
+  const previewSrc = renderableImageUrl(
+    captured?.preview ?? (existing.status === "ready" ? existing.url : undefined),
+  );
 
   const customTypeInputRef = useRef<HTMLInputElement>(null);
-
-  /* Pre-fill when editing */
-  useEffect(() => {
-    if (editItem) {
-      setQuantity(editItem.stock);
-      setCondition(editItem.condition);
-      setCategory(editItem.category || "Uncategorized");
-      setImageUrl(editItem.imageUrl);
-
-      const isPreset = ITEM_TYPE_PRESETS.includes(editItem.itemType);
-      if (isPreset) {
-        setItemType(editItem.itemType);
-        setIsCustomType(false);
-        setCustomType("");
-      } else {
-        setItemType(CUSTOM_SENTINEL);
-        setIsCustomType(true);
-        setCustomType(editItem.itemType);
-      }
-    } else {
-      setQuantity(1);
-      setCondition(3);
-      setItemType("book");
-      setIsCustomType(false);
-      setCustomType("");
-      setCategory("Uncategorized");
-      setImageUrl(undefined);
-    }
-  }, [editItem, open]);
 
   /* Focus custom input when it appears */
   useEffect(() => {
@@ -82,14 +101,22 @@ export function AddItemDialog({
     }
   }, [isCustomType]);
 
-  const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+  /* Revoke the previous preview when it is replaced, and on unmount. */
+  useEffect(() => {
+    if (!captured) return;
+    return () => URL.revokeObjectURL(captured.preview);
+  }, [captured]);
+
+  const handleImageUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      setImageUrl(event.target?.result as string);
-    };
-    reader.readAsDataURL(file);
+    setImageError("");
+    try {
+      const image = await captureImage(file);
+      setCaptured({ image, preview: URL.createObjectURL(file) });
+    } catch (err) {
+      setImageError(err instanceof Error ? err.message : "That image could not be used.");
+    }
   };
 
   const handleTypeSelectChange = (val: string) => {
@@ -114,7 +141,7 @@ export function AddItemDialog({
     ? customType.trim() || "other"
     : itemType;
 
-  const handleSave = () => {
+  const handleSave = async () => {
     const nameInput = document.getElementById("field-name") as HTMLInputElement;
     const subtitleInput = document.getElementById("field-subtitle") as HTMLInputElement;
     const tagsInput = document.getElementById("field-tags") as HTMLInputElement;
@@ -127,8 +154,10 @@ export function AddItemDialog({
     const cat = categoryInput?.value || "Uncategorized";
     const description = descInput?.value || "";
 
-    if (onSave) {
-      onSave({
+    setSaving(true);
+    setError("");
+    try {
+      await onSave?.({
         name,
         subtitle,
         itemType: resolvedItemType,
@@ -137,13 +166,19 @@ export function AddItemDialog({
         tags,
         condition,
         description,
-        imageUrl,
+        image: captured?.image,
+        imageUrl: captured ? undefined : editItem?.imageUrl,
       });
+      onClose();
+    } catch (e) {
+      // Keep the dialog open with the user's input: a quota, compression or
+      // IndexedDB failure must never discard what they typed (audit 4.1.6).
+      console.error("[owlshelf] save item failed", e);
+      setError(e instanceof Error ? e.message : "Failed to save. Please try again.");
+    } finally {
+      setSaving(false);
     }
-    onClose();
   };
-
-  if (!open) return null;
 
   return (
     <div
@@ -190,9 +225,9 @@ export function AddItemDialog({
               style={{ display: "none" }}
               onChange={handleImageUpload}
             />
-            {imageUrl ? (
+            {previewSrc ? (
               <img
-                src={imageUrl}
+                src={previewSrc}
                 alt="Current item"
                 style={{ width: "100%", height: 120, objectFit: "cover", borderRadius: 8 }}
               />
@@ -204,6 +239,7 @@ export function AddItemDialog({
               </>
             )}
           </label>
+          {imageError && <p className="field-error">{imageError}</p>}
 
           <div className="dialog-fields">
             {/* Item name */}
@@ -369,12 +405,17 @@ export function AddItemDialog({
 
         {/* Footer */}
         <div className="dialog-footer">
-          <button id="dialog-cancel" className="btn-ghost" onClick={onClose}>
+          {error && (
+            <p className="field-error" style={{ marginRight: "auto" }}>
+              {error}
+            </p>
+          )}
+          <button id="dialog-cancel" className="btn-ghost" onClick={onClose} disabled={saving}>
             Cancel
           </button>
-          <button id="dialog-save" className="btn-primary" onClick={handleSave}>
+          <button id="dialog-save" className="btn-primary" onClick={handleSave} disabled={saving}>
             <Plus size={15} strokeWidth={2.2} />
-            {isEdit ? "Save Changes" : "Add Item"}
+            {saving ? "Saving…" : isEdit ? "Save Changes" : "Add Item"}
           </button>
         </div>
       </div>

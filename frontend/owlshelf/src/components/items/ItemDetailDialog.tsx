@@ -1,4 +1,6 @@
 import { X, Diamond } from "lucide-react";
+import { renderableImageUrl } from "@/lib/media";
+import { useMediaSrc } from "@/lib/hooks";
 import type { Item } from "@/types/item";
 import { ITEM_TYPE_LABELS } from "@/types/item";
 
@@ -6,6 +8,9 @@ interface ItemDetailDialogProps {
   item: Item | null;
   onClose: () => void;
   onEdit: (item: Item) => void;
+  /** Opens the move picker. The command path has supported both moves since
+   *  step 3; this is the affordance that makes them reachable. */
+  onMove: (item: Item) => void;
 }
 
 function ConditionDots({ value }: { value: number }) {
@@ -29,8 +34,13 @@ export function ItemDetailDialog({
   item,
   onClose,
   onEdit,
+  onMove,
 }: ItemDetailDialogProps) {
+  // The hook runs before the early return: hooks cannot be conditional.
+  const media = useMediaSrc(item?.imageUrl, item?.profileId ?? "");
   if (!item) return null;
+
+  const imageSrc = media.status === "ready" ? renderableImageUrl(media.url) : undefined;
 
   return (
     <div
@@ -46,9 +56,9 @@ export function ItemDetailDialog({
       >
         {/* Image */}
         <div className="detail-image-wrap">
-          {item.imageUrl ? (
+          {imageSrc ? (
             <img
-              src={item.imageUrl}
+              src={imageSrc}
               alt={item.name}
               className="detail-image"
             />
@@ -111,17 +121,26 @@ export function ItemDetailDialog({
             </div>
           </div>
 
-          {/* Edit button */}
-          <button
-            id="detail-edit"
-            className="btn-primary detail-edit-btn"
-            onClick={() => {
-              onClose();
-              onEdit(item);
-            }}
-          >
-            Edit Item
-          </button>
+          {/* Actions */}
+          <div className="detail-actions">
+            <button
+              id="detail-move"
+              className="btn-ghost detail-move-btn"
+              onClick={() => onMove(item)}
+            >
+              Move
+            </button>
+            <button
+              id="detail-edit"
+              className="btn-primary detail-edit-btn"
+              onClick={() => {
+                onClose();
+                onEdit(item);
+              }}
+            >
+              Edit Item
+            </button>
+          </div>
         </div>
       </div>
     </div>
