@@ -79,6 +79,12 @@ def client_ip(websocket: WebSocket, cfg: RelayConfig) -> str:
     sets it itself and strips any client-supplied copy, while an XFF header is
     appended to by intermediate proxies and its FIRST element can be a value the
     client sent (gap G2).
+
+    This reads the SOCKET's peer, which is only true because `main.py` starts
+    uvicorn with `proxy_headers=False`. uvicorn's default rewrites
+    `websocket.client` from `X-Forwarded-For` for a loopback peer before this
+    runs — i.e. before the loopback test below can happen — which turns that
+    test into a test of the caller's own header.
     """
     peer = websocket.client.host if websocket.client else "unknown"
     if cfg.trust_forwarded_for and peer in _LOOPBACK:

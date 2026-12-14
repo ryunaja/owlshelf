@@ -21,12 +21,14 @@ import asyncio
 import json
 import uuid
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import websockets
 
 from app.relay.constants import RelayConfig, topology_label
 from app.relay.endpoint import client_ip
+import main as relay_main
 from tests.conftest import ORIGIN, hello_frame
 
 
@@ -73,6 +75,39 @@ class TestClientIp:
 
     def test_an_untrusted_peer_with_no_header_still_buckets_on_its_address(self):
         assert client_ip(fake_socket("203.0.113.9"), RelayConfig()) == "203.0.113.9"
+
+
+class TestTheProcessKeepsThePeerHonest:
+    """`client_ip`'s loopback test is only meaningful if uvicorn does not pre-empt it.
+
+    uvicorn's `proxy_headers` defaults to True: for any peer in
+    `forwarded_allow_ips` (127.0.0.1 unless told otherwise) it replaces
+    `scope["client"]` with the `X-Forwarded-For` value before the ASGI app runs.
+    Every peer in the mandated topology is 127.0.0.1, so the gate documented in
+    `endpoint.py` was being enforced on an already-substituted value. That is a
+    keyword in a call nothing else reads, so it gets its own assertion.
+    """
+
+    def test_uvicorn_is_started_with_proxy_headers_off(self, monkeypatch):
+        captured: dict[str, Any] = {}
+
+        def fake_run(app: str, **kwargs: Any) -> None:
+            captured["app"] = app
+            captured.update(kwargs)
+
+        monkeypatch.setattr(relay_main.uvicorn, "run", fake_run)
+        monkeypatch.setenv("ALLOWED_ORIGINS", ORIGIN)
+        for name in ("RELAY_CONFIG", "RELAY_HOST", "PORT", "FORWARDED_ALLOW_IPS"):
+            monkeypatch.delenv(name, raising=False)
+
+        relay_main.main()
+
+        assert captured["proxy_headers"] is False, (
+            "uvicorn would rewrite the peer from X-Forwarded-For, so client_ip "
+            "would never see the socket address it is supposed to gate on"
+        )
+        assert captured["host"] == "127.0.0.1", "still loopback unless told otherwise"
+        assert captured["workers"] == 1, "the room registry is process-local"
 
 
 class TestTopologyResolution:
@@ -172,3 +207,29 @@ async def test_direct_topology_refuses_to_bucket_four_tunnel_users_apart(relay_f
                 await ws.close()
             except Exception:
                 pass
+
+
+async def test_direct_topology_ignores_a_header_the_caller_chose(relay_factory):
+    """`direct` promises to ignore forwarded headers, and uvicorn must not undo it.
+
+    Before `proxy_headers=False`, uvicorn replaced the peer from
+    `X-Forwarded-For` for any loopback peer — which is every peer behind the
+    pod's proxy — so a caller could hand itself a fresh bucket and walk past
+    `conns_per_ip` while the config claimed headers were ignored. The unit tests
+    above cannot catch it: they build the socket record the app sees, and the
+    substitution happened before that record existed.
+    """
+    relay = relay_factory(trust_forwarded_for=False)
+    ws = await websockets.connect(
+        relay.url,
+        origin=ORIGIN,
+        additional_headers={"X-Forwarded-For": "203.0.113.7"},
+    )
+    try:
+        await ws.send(json.dumps(hello_frame(conn_id=str(uuid.uuid4()))))
+        await asyncio.sleep(0.1)
+        assert set(relay.registry.ip_counts) == {"127.0.0.1"}, (
+            "the bucket is the socket peer, not a header the caller picked"
+        )
+    finally:
+        await ws.close()
